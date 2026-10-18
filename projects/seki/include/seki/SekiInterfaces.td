@@ -35,6 +35,11 @@ def SekiEpilogueFusableOpInterface : OpInterface<"SekiEpilogueFusableOpInterface
         absorbed by SekiFuseOpsPass's epilogue fusion pattern into a seki.fused_computation region,
         provided they have a single result and exactly one operand by seki.matmul or an
         existing seki.fused_computation (all other operands become new group inputs).
+        Contract for implementors: the op must be shape-preserving with respect to whichever operand
+        is the "chain" value (the output tensor shape must exactly match that operand's shape; element
+        type may differ, as with seki.cast). This is required by --seki-tile-ops's region-tiling step,
+        which rebuilds each main-chain op at a smaller tile size by cloning it onto an already-tile-sized
+        operand and recomputing its result type from operand's shape.
     }];
     let cppNamespace = "::mlir::seki";
 }
