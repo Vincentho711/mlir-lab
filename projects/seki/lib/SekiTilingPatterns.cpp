@@ -1,9 +1,21 @@
 #include "seki/SekiTilingPatterns.h"
 #include "seki/SekiOps.h"
+#include "seki/SekiTargetInfo.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
 
 namespace mlir::seki {
+
+llvm::SmallVector<mlir::OpFoldResult> getSekiTileSizes(mlir::OpBuilder &b, mlir::TilingInterface op,
+                                                        SekiTargetInfo &info) {
+    llvm::SmallVector<mlir::OpFoldResult> tileSizes;
+    if (mlir::isa<BatchMatmulOp>(op.getOperation()))
+        tileSizes.push_back(b.getIndexAttr(1));
+    tileSizes.push_back(b.getIndexAttr(info.getMACRows()));
+    tileSizes.push_back(b.getIndexAttr(info.getMACCols()));
+    return tileSizes;
+}
+
 // Commutes extract_slice(cast(A)) -> cast(extract_slice(A)).
 // This allows for loading casted directly from memory to avoid operating
 // cast in vec engine.

@@ -10,17 +10,14 @@ class FusedComputationOp;
 // by construction in EpilogueFusionPattern.
 llvm::SmallVector<mlir::Operation *> getFusedComputationMainChain(FusedComputationOp op);
 
-mlir::Operation *rebuildMainChainOpAtTile(mlir::OpBuilder &b, mlir::Operation *op,
-                                          mlir::IRMapping &outerMapping,
-                                          mlir::IRMapping &tileMapping,
-                                          llvm::ArrayRef<mlir::OpFoldResult> offsets,
-                                          llvm::ArrayRef<mlir::OpFoldResult> sizes);
+// Materialises the tile-sized instance of `op` (a main-chain op from inside a fused_computation body) at the tile
+// described by (offsets, sizes). Any operand not present in `tileMapping` is resolved by slicing the operand's
+// own current value directly. Both earlier main-chain results and extra-producer/block-arg values are ordinary in
+// region values.
+mlir::Operation *materialiseMainChainOpAtTile(mlir::OpBuilder &b, mlir::Operation *op,
+                                              mlir::IRMapping &tileMapping,
+                                              llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                              llvm::ArrayRef<mlir::OpFoldResult> sizes);
 
-// Clones every extra-producer op in `op`'s body (everything not part of `mainChain`) once,
-// to the insertion point current on `b`, consuming the group's real outer inputs instead of
-// region's blcok arguments. Populates `outerMapping` with both the block-arg -> outer-input
-// seeding and each cloned extra-producer's original result -> clone-result entry.
-void uninlineExtraProducers(mlir::OpBuilder &b, FusedComputationOp op, llvm::ArrayRef<mlir::Operation *> mainChain,
-                            mlir::IRMapping &outerMapping);
 } // mlir::seki
 #endif

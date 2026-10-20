@@ -21,9 +21,6 @@ struct SekiTileOpsPass : impl::SekiTileOpsPassBase<SekiTileOpsPass> {
         mlir::seki::SekiTargetInfo info(mod);
         if (!info.hasMACArray())
             return;
-        int64_t tileRows = info.getMACRows();
-        int64_t tileCols = info.getMACCols();
-
         // Collect all ops that support tiling.
         llvm::SmallVector<mlir::TilingInterface> toTile;
         mod.walk([&](mlir::Operation *op) {
@@ -35,11 +32,7 @@ struct SekiTileOpsPass : impl::SekiTileOpsPassBase<SekiTileOpsPass> {
         for (mlir::TilingInterface op : toTile) {
             // Tile sizes mirror the iteration domain: [M, K] for seki.matmul.
             // [batch, M, K] for seki.batch_matmul.
-            llvm::SmallVector<mlir::OpFoldResult> tileSizes;
-            if (mlir::isa<mlir::seki::BatchMatmulOp>(op.getOperation()))
-                tileSizes.push_back(rewriter.getIndexAttr(1));
-            tileSizes.push_back(rewriter.getIndexAttr(tileRows));
-            tileSizes.push_back(rewriter.getIndexAttr(tileCols));
+            llvm::SmallVector<mlir::OpFoldResult> tileSizes = mlir::seki::getSekiTileSizes(rewriter, op, info);
 
             mlir::scf::SCFTilingOptions options;
             options.setTileSizes(tileSizes);
