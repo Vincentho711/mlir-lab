@@ -83,13 +83,16 @@ llvm::SmallVector<mlir::Range> getMatmulIterationDomain(mlir::OpBuilder &b, mlir
 //       entirely from the result type; this is only legal because its
 //       size is statically 1)
 mlir::Value sliceTo2D(mlir::OpBuilder &b, mlir::Location loc, mlir::Value src, llvm::ArrayRef<mlir::OpFoldResult> offsets,
-                      llvm::ArrayRef<mlir::OpFoldResult> sizes, int64_t dim0, int64_t dim1) {
+                      llvm::ArrayRef<mlir::OpFoldResult> sizes) {
     auto srcType = mlir::cast<mlir::RankedTensorType>(src.getType());
-    // Stride is always 1
+    // Stride is always 1.
     llvm::SmallVector<mlir::OpFoldResult> strides(offsets.size(), b.getIndexAttr(1));
-    // Result type we ask for is always 2D (dim0xdim1).
-    // When source has more than 2 dims (batchRank > 0), requesting a smaller-rank result than the source.
-    auto resultType = mlir::RankedTensorType::get({dim0, dim1}, srcType.getElementType());
+    // Result is always 2D, derived from `sizes` directly so a dynamic
+    // (boundary-clamped) tile size is preserved correctly instead of being
+    // read as a compile-time constant. When source has more than 2 dims
+    // (batchRank > 0), this drops the leading (always-size-1) batch dims
+    // via rank reduction.
+    auto resultType = mlir::tensor::ExtractSliceOp::inferCanonicalRankReducedResultType(2, srcType, sizes);
     return mlir::tensor::ExtractSliceOp::create(b, loc, resultType, src, offsets, sizes, strides);
 }
 
@@ -99,7 +102,8 @@ mlir::Value sliceTo2D(mlir::OpBuilder &b, mlir::Location loc, mlir::Value src, l
 //    A: tensor<256x512xbf16>, B: tensor<512x256xbf16>, C: tensor<256x256xf32>
 //    offsets = [128, 256], sizes = [128, 128]
 //
-//    mSize = sizes[0] = 128, kSize = sizesa[1] = 128.
+//    M-tile size = sizes[0] = 128, K-tile size = sizes[1] = 128 (sliceTo2D reads
+//    these from `sizes` directly; either may be dynamic on a boundary tile).
 //
 //    A slice : offset/sizes used as is
 //      tensor.extract_slice %A[128,256][128,128][1,1] : tensor<256x512xbf16> to tensor<128x128xbf16>
@@ -132,10 +136,10 @@ mlir::FailureOr<mlir::TilingResult> getMatmulTiledImplementation(mlir::OpBuilder
                                                                  mlir::ArrayRef<mlir::OpFoldResult> sizes, int64_t batchRank) {
     mlir::OpFoldResult zero = b.getIndexAttr(0);
 
-    // A slice: offsets/sizes already [batch, M, K].
-    int64_t mSize = *mlir::getConstantIntValue(sizes[batchRank]);
-    int64_t kSize = *mlir::getConstantIntValue(sizes[batchRank + 1]);
-    mlir::Value aSlice = sliceTo2D(b, loc, A, offsets, sizes, mSize, kSize);
+    // A slice: offsets/sizes already [batch, M, K]. M/K tile sizes are read
+    // directly off `sizes` by sliceTo2D itself, not here as compile-time
+    // constants, since either may be a dynamic, boundary-clamped value.
+    mlir::Value aSlice = sliceTo2D(b, loc, A, offsets, sizes);
 
     // B slice: physical layout depends on transposeB.
     auto bType = mlir::cast<mlir::RankedTensorType>(B.getType());
@@ -158,9 +162,7 @@ mlir::FailureOr<mlir::TilingResult> getMatmulTiledImplementation(mlir::OpBuilder
         bSizes.push_back(sizes[batchRank + 1]);
     }
 
-    mlir::Value bSlice = transposeB
-        ? sliceTo2D(b, loc, B, bOffsets, bSizes, nSize, kSize)
-        : sliceTo2D(b, loc, B, bOffsets, bSizes, kSize, nSize);
+    mlir::Value bSlice = sliceTo2D(b, loc, B, bOffsets, bSizes);
 
     // C slice: [batch..., M, N], M-tile at offsets[batchRank], N in full.
     llvm::SmallVector<mlir::OpFoldResult> cOffsets(offsets.begin(), offsets.begin() + batchRank);
@@ -169,7 +171,7 @@ mlir::FailureOr<mlir::TilingResult> getMatmulTiledImplementation(mlir::OpBuilder
     cOffsets.push_back(zero);
     cSizes.push_back(sizes[batchRank]);
     cSizes.push_back(b.getIndexAttr(nSize));
-    mlir::Value cSlice = sliceTo2D(b, loc, C, cOffsets, cSizes, mSize, nSize);
+    mlir::Value cSlice = sliceTo2D(b, loc, C, cOffsets, cSizes);
 
     // Build the new, smaller 2D seki.matmul on the three slices.
     mlir::UnitAttr transposeBAttr = transposeB ? b.getUnitAttr() : nullptr;

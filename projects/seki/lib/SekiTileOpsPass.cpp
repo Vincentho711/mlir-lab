@@ -2,6 +2,7 @@
 #include "seki/SekiTargetInfo.h"
 #include "seki/SekiOps.h"
 #include "seki/SekiTilingPatterns.h"
+#include "seki/SekiFusedRegionTiling.h"
 #include "mlir/Dialect/SCF/Transforms/TileUsingInterface.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -24,7 +25,7 @@ struct SekiTileOpsPass : impl::SekiTileOpsPassBase<SekiTileOpsPass> {
         // Collect all ops that support tiling.
         llvm::SmallVector<mlir::TilingInterface> toTile;
         mod.walk([&](mlir::Operation *op) {
-            if (mlir::isa<mlir::seki::SekiTileableOpInterface>(op))
+            if (mlir::isa<mlir::seki::SekiTileableOpInterface>(op) && !op->getParentOfType<mlir::seki::FusedComputationOp>())
                 toTile.push_back(mlir::cast<mlir::TilingInterface>(op));
         });
 
@@ -46,6 +47,18 @@ struct SekiTileOpsPass : impl::SekiTileOpsPassBase<SekiTileOpsPass> {
                 return;
             }
             rewriter.replaceOp(op, tilingResult->replacements);
+        }
+
+        // Collect and tile every fused_computation group
+        llvm::SmallVector<mlir::seki::FusedComputationOp> toTileFused;
+        mod.walk([&](mlir::seki::FusedComputationOp op) { toTileFused.push_back(op); });
+
+        for (mlir::seki::FusedComputationOp op : toTileFused) {
+            if (mlir::failed(mlir::seki::tileFusedComputationOp(rewriter, op, info))) {
+                op.emitError("failed to tile fused computation");
+                signalPassFailure();
+                return;
+            }
         }
 
         // Commute any extract_slice(cast(A)) patterns tiling just introduced
