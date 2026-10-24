@@ -92,6 +92,21 @@ def Seki_BatchMatmulOp : SekiOp<"batch_matmul", [
     let hasVerifier = 1;
 }
 
+def Seki_SoftmaxOp : SekiOp<"softmax", [
+    Pure, SameOperandsAndResultType, DeclareOpInterfaceMethods<SekiExecUnitOpInterface>,
+    DeclareOpInterfaceMethods<TilingInterface,
+    ["getIterationDomain", "getLoopIteratorTypes", "getResultTilePosition", "getTiledImplementation"]>,
+    SekiTileableOpInterface]> {
+    // Row wise softmax: normalises the last axis (S_k, the reduction axis)
+    // into a probability distribution, independently per row of the first axis (S_q, the parallel axis).
+    // Rank 2 only for now, a leading batch dim for multi-head attenteion is deferred. 
+    let summary = "Row wise softmax over the last axis";
+    let arguments = (ins AnyRankedTensor:$input);
+    let results = (outs AnyRankedTensor:$output);
+    let assemblyFormat = "$input attr-dict `:` type($input) `->` type($output)";
+    let hasVerifier = 1;
+}
+
 def Seki_BroadcastOp : SekiOp<"broadcast", [Pure]> {
     let summary = "Broadcast tensor along specified dimensions";
     let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$broadcast_dims);

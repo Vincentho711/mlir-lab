@@ -73,10 +73,10 @@ struct EpilogueFusionPattern : OpInterfaceRewritePattern<SekiEpilogueFusableOpIn
         llvm::SmallVector<Operation *> bodyOps;
 
         Operation *predDefOp = chainOperand.getDefiningOp();
-        if (auto matmulOp = mlir::dyn_cast<MatmulOp>(predDefOp)) {
+        if (mlir::isa<SekiTileableOpInterface>(predDefOp)) {
             // No existing group, the matmul itself becomes the first body op of the fused_computation.
-            groupInputs = {matmulOp.getA(), matmulOp.getB(), matmulOp.getC()};
-            bodyOps.push_back(matmulOp);
+            groupInputs.assign(predDefOp->getOperands().begin(), predDefOp->getOperands().end());
+            bodyOps.push_back(predDefOp);
         } else if (auto groupOp = mlir::dyn_cast<FusedComputationOp>(predDefOp)) {
             // Absorb, there is already a return from a fused_computation op, hence we can reuse.
             groupInputs.assign(groupOp.getInputs().begin(), groupOp.getInputs().end());
@@ -153,9 +153,9 @@ struct EpilogueFusionPattern : OpInterfaceRewritePattern<SekiEpilogueFusableOpIn
         // Replace the original op's result with the group's result.
         rewriter.replaceOp(op, fused.getResult());
 
-        // Erase the old predecesser only if it was bare matmul
-        if (auto matmulOp = mlir::dyn_cast<MatmulOp>(predDefOp))
-            rewriter.eraseOp(matmulOp);
+        // Erase the old predecesser only if it was a bare tileable seed.
+        if (mlir::isa<SekiTileableOpInterface>(predDefOp))
+            rewriter.eraseOp(predDefOp);
 
         return success();
     }
@@ -164,7 +164,7 @@ private:
         if (!v.hasOneUse())
             return false;
         Operation *def = v.getDefiningOp();
-        return mlir::isa_and_nonnull<MatmulOp, FusedComputationOp>(def);
+        return mlir::isa_and_nonnull<SekiTileableOpInterface, FusedComputationOp>(def);
     }
 };
 
