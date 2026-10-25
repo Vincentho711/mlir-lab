@@ -172,4 +172,88 @@ void populateEpilogueFusionPatterns(RewritePatternSet &patterns) {
     patterns.add<EpilogueFusionPattern>(patterns.getContext());
 }
 
+// Recognises softmax's five-op RISC decomposition and folds it into one seki.softmax
+// E.g.:
+// %m       = seki.reduce<max> %scaled axis=-1      // m   = max_j(x_j)            : 128x256 -> 128
+// %m_b     = seki.broadcast %m ...                 // m̂   = broadcast(m)          : 128     -> 128x256
+// %shifted = seki.ew_binary<sub> %scaled, %m_b     // shifted = x - m̂            : 128x256 (elementwise)
+// %e       = seki.ew_unary<exp> %shifted           // e   = exp(shifted)          : 128x256 (elementwise)
+// %s       = seki.reduce<add> %e axis=-1           // s   = Σⱼ e_ij               : 128x256 -> 128
+// %s_b     = seki.broadcast %s ...                 // ŝ   = broadcast(s)          : 128     -> 128x256
+// %probs   = seki.ew_binary<div> %e, %s_b          // probs = e / ŝ               : 128x256 (elementwise)
+struct SoftmaxFusionPattern : OpRewritePattern<EwBinaryOp> {
+    using OpRewritePattern<EwBinaryOp>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(EwBinaryOp divOp, PatternRewriter &rewriter) const override {
+        // div(%e, %sum_b), %e is the diamond value read a second time below.
+        if (divOp.getFn() != BinaryFn::div)
+            return failure();
+
+        Value e = divOp.getLhs();
+        Value sumB = divOp.getRhs();
+    
+        auto sumBroadcast = sumB.getDefiningOp<BroadcastOp>();
+        if (!sumBroadcast || !sumB.hasOneUse())
+            return failure();
+
+        auto reduceSum = sumBroadcast.getInput().getDefiningOp<ReduceOp>();
+        if (!reduceSum || reduceSum.getFn() != ReduceFn::sum || !sumBroadcast.getInput().hasOneUse())
+            return failure();
+
+        // The diamond shape: reduce<sum? must read the same %e that div reads
+        // directly, and nothing else may read %e at all.
+        if (reduceSum.getInput() != e || !e.hasNUses(2))
+            return failure();
+
+        auto expOp = e.getDefiningOp<EwUnaryOp>();
+        if (!expOp || expOp.getFn() != UnaryFn::exp)
+            return failure();
+
+        Value shifted = expOp.getInput();
+        auto subOp = shifted.getDefiningOp<EwBinaryOp>();
+        if (!subOp || subOp.getFn() != BinaryFn::sub || !shifted.hasOneUse())
+            return failure();
+        // %shifted = seki.ew_binary<sub> %scaled, %m_b
+        Value scores = subOp.getLhs();
+        Value maxB = subOp.getRhs();
+
+        auto maxBroadcast = maxB.getDefiningOp<BroadcastOp>();
+        if (!maxBroadcast || !maxB.hasOneUse())
+            return failure();
+
+        auto reduceMax = maxBroadcast.getInput().getDefiningOp<ReduceOp>();
+        if (!reduceMax || reduceMax.getFn() != ReduceFn::max || !maxBroadcast.getInput().hasOneUse())
+            return failure();
+
+        if (reduceMax.getInput() != scores || !scores.hasNUses(2))
+            return failure();
+
+        // Both reductions must reduce the last axis and both broadcasts must restore exactly that axis.
+        auto scoresType = mlir::cast<mlir::RankedTensorType>(scores.getType());
+        int64_t lastAxis = scoresType.getRank() - 1;
+        if (reduceMax.getAxis() != lastAxis || reduceSum.getAxis() != lastAxis)
+            return failure();
+
+        llvm::SmallVector<int64_t> identityDims;
+        for (int64_t i = 0; i < lastAxis; ++i)
+            identityDims.push_back(i);
+        if (maxBroadcast.getBroadcastDims() != llvm::ArrayRef<int64_t>(identityDims) ||
+            sumBroadcast.getBroadcastDims() != llvm::ArrayRef<int64_t>(identityDims))
+            return failure();
+
+        rewriter.replaceOpWithNewOp<SoftmaxOp>(divOp, divOp.getResult().getType(), scores);
+        rewriter.eraseOp(sumBroadcast);
+        rewriter.eraseOp(reduceSum);
+        rewriter.eraseOp(expOp);
+        rewriter.eraseOp(subOp);
+        rewriter.eraseOp(maxBroadcast);
+        rewriter.eraseOp(reduceMax);
+        return success();
+    }
+};
+
+void populateSoftmaxFusionPatterns(RewritePatternSet &patterns) {
+    patterns.add<SoftmaxFusionPattern>(patterns.getContext());
+}
+
 } // namespace mlir::seki

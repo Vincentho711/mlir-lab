@@ -264,6 +264,55 @@ llvm::SmallVector<mlir::Range> BatchMatmulOp::getIterationDomain(mlir::OpBuilder
     return getMatmulIterationDomain(b, getLoc(), getA(), /*batchRank=*/1);
 }
 
+llvm::SmallVector<mlir::utils::IteratorType> SoftmaxOp::getLoopIteratorTypes() {
+    // Only S_q: each row's softmax is independent of every other row.
+    return {mlir::utils::IteratorType::parallel};
+}
+
+llvm::SmallVector<mlir::Range> SoftmaxOp::getIterationDomain(mlir::OpBuilder &b) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    mlir::OpFoldResult zero = b.getIndexAttr(0);
+    mlir::OpFoldResult one = b.getIndexAttr(1);
+    // S_q is dim 0; the iteration domain has exactly this one entry.
+    return {mlir::Range{zero, b.getIndexAttr(inputType.getShape()[0]), one}};
+}
+
+mlir::FailureOr<mlir::TilingResult> SoftmaxOp::getTiledImplementation(mlir::OpBuilder &b, llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                                                      llvm::ArrayRef<mlir::OpFoldResult> sizes) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    int64_t sK = inputType.getShape()[1];
+
+    llvm::SmallVector<mlir::OpFoldResult> sliceOffsets = {offsets[0], b.getIndexAttr(0)};
+    llvm::SmallVector<mlir::OpFoldResult> sliceSizes = {sizes[0], b.getIndexAttr(sK)};
+
+    llvm::SmallVector<mlir::OpFoldResult> sliceStrides(2, b.getIndexAttr(1));
+    auto sliceType = mlir::cast<mlir::RankedTensorType>(mlir::tensor::ExtractSliceOp::inferResultType(inputType, sliceSizes));
+    mlir::Value inputSlice = mlir::tensor::ExtractSliceOp::create(b, getLoc(), sliceType, getInput(), sliceOffsets, sliceSizes, sliceStrides);
+
+    auto tiledSoftmax = SoftmaxOp::create(b, getLoc(), inputSlice.getType(), inputSlice);
+
+    return mlir::TilingResult{{tiledSoftmax}, {tiledSoftmax.getResult()}, {inputSlice.getDefiningOp()}};
+}
+
+mlir::LogicalResult SoftmaxOp::getResultTilePosition(mlir::OpBuilder &b, unsigned resultNumber, llvm::ArrayRef<mlir::OpFoldResult> offsets, llvm::ArrayRef<mlir::OpFoldResult> sizes,
+                                                     llvm::SmallVector<mlir::OpFoldResult> &resultOffsets, llvm::SmallVector<mlir::OpFoldResult> &resultSizes) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    resultOffsets = {offsets[0], b.getIndexAttr(0)};
+    resultSizes = {sizes[0], b.getIndexAttr(inputType.getShape()[1])};
+    return mlir::success();
+}
+
+mlir::LogicalResult SoftmaxOp::verify() {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    if (inputType.getRank() != 2)
+        return emitOpError("expected rank-2 input (S_q x S_k), got rank ") << inputType.getRank();
+    return mlir::success();
+}
+
+llvm::SmallVector<mlir::seki_hw::HardwareUnit> SoftmaxOp::getRequiredUnits() {
+    return {mlir::seki_hw::HardwareUnit::VecEngine};
+}
+
 // Tells the framework that C (operand index 2) is the destination for C_out = A * B + C_in
 mlir::MutableOperandRange MatmulOp::getDpsInitsMutable() {
     return MutableOperandRange(getOperation(), /*start=*/2, /*length=*/1);

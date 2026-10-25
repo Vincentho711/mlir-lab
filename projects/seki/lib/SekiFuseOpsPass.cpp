@@ -22,6 +22,9 @@ struct SekiFuseOpsPass : impl::SekiFuseOpsPassBase<SekiFuseOpsPass> {
         // Fuse matmul + single-op epilogue (including bias-add) into seki.fused_computation
         mlir::seki::populateEpilogueFusionPatterns(patterns);
 
+        // Convert 5-ops sequence into seki.softmax
+        mlir::seki::populateSoftmaxFusionPatterns(patterns);
+
         // applyPatternsGreedily runs all patterns to a fixed point
         if (mlir::failed(mlir::applyPatternsGreedily(func, std::move(patterns))))
             signalPassFailure();
