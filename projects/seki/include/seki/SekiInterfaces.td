@@ -5,12 +5,21 @@ include "mlir/IR/OpBase.td"
 
 def SekiTileableOpInterface : OpInterface<"SekiTileableOpInterface"> {
     let description = [{
-        Marker interface with no required methods. Ops implementing this interface
-        are the ones --seki-tile-ops is responsible for tiling via TilingInterface
-        + tileUsingSCF. This scopes the pass to seki's own ops.
+        Ops implementing this interface are the ones --seki-tile-ops is responsible for tiling
+        via TilingInteface + tileUsing SCF.
+
+        getTileSizes lets each op answer "what tile sizes should I be tiled with" for itself.
+        E.g. [M, K] for matmul-family ops, [S_q] only for seki.softmax (S_k is never tiled).
+        This keeps --seki-til-ops fully generic.
     }];
     let cppNamespace = "::mlir::seki";
+    let methods = [
+        InterfaceMethod<"Tile sizes for this op's own iteration domain, given the hardware's capabilities.",
+                        "::llvm::FailureOr<::llvm::SmallVector<::mlir::OpFoldResult>>", "getTileSizes",
+                        (ins "::mlir::OpBuilder &":$b, "::mlir::seki::SekiTargetInfo &":$info)>,
+    ];
 }
+
 def SekiEwFnOpInterface : OpInterface<"SekiEwFnOpInterface"> {
     let description = [{
         Interface implemented by seki elementwise ops that carry a fn enum attribute (ew_unary, ew_binary).

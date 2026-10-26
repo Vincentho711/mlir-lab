@@ -1,4 +1,5 @@
 #include "seki/SekiOps.h"
+#include "seki/SekiTargetInfo.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
@@ -21,6 +22,15 @@ llvm::SmallVector<mlir::utils::IteratorType> getMatmulLoopIteratorTypes(int64_t 
     // For MxKxN, K-tile accumulate into the same output tile.
     types.push_back(mlir::utils::IteratorType::reduction);
     return types;
+}
+
+llvm::SmallVector<mlir::OpFoldResult> getMatmulTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info, int64_t batchRank) {
+    llvm::SmallVector<mlir::OpFoldResult> tileSizes;
+    for (int64_t i = 0; i < batchRank; ++i)
+        tileSizes.push_back(b.getIndexAttr(1));
+    tileSizes.push_back(b.getIndexAttr(info.getMACRows()));
+    tileSizes.push_back(b.getIndexAttr(info.getMACCols()));
+    return tileSizes;
 }
 
 llvm::SmallVector<mlir::Range> getMatmulIterationDomain(mlir::OpBuilder &b, mlir::Location loc, mlir::Value A, int64_t batchRank) {
@@ -264,6 +274,14 @@ llvm::SmallVector<mlir::Range> BatchMatmulOp::getIterationDomain(mlir::OpBuilder
     return getMatmulIterationDomain(b, getLoc(), getA(), /*batchRank=*/1);
 }
 
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> MatmulOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    return getMatmulTileSizes(b, info, /*batchRank=*/0);
+}
+
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> BatchMatmulOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    return getMatmulTileSizes(b, info, /*batchRank=*/1);
+}
+
 llvm::SmallVector<mlir::utils::IteratorType> SoftmaxOp::getLoopIteratorTypes() {
     // Only S_q: each row's softmax is independent of every other row.
     return {mlir::utils::IteratorType::parallel};
@@ -311,6 +329,17 @@ mlir::LogicalResult SoftmaxOp::verify() {
 
 llvm::SmallVector<mlir::seki_hw::HardwareUnit> SoftmaxOp::getRequiredUnits() {
     return {mlir::seki_hw::HardwareUnit::VecEngine};
+}
+
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> SoftmaxOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    int64_t sK = inputType.getShape()[1];
+    if (sK > info.getMACCols()) {
+        emitOpError("reduction axis S_k = ") << sK << " exceeds the hardware's single-tile width ("
+            << info.getMACCols() << "); multi-tile online softmax (seki.flash_attention) is not yet implemented";
+        return mlir::failure();
+    }
+    return llvm::SmallVector<mlir::OpFoldResult>{b.getIndexAttr(info.getMACRows())};
 }
 
 // Tells the framework that C (operand index 2) is the destination for C_out = A * B + C_in

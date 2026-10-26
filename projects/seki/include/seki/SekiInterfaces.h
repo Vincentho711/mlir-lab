@@ -5,6 +5,10 @@
 #include "seki/SekiDialect.h"
 #include "seki_hw/SekiHwAttrs.h"
 
+namespace mlir::seki {
+class SekiTargetInfo;
+}
+
 #include "seki/SekiInterfaces.h.inc"
 
 #endif // SEKI_INTERFACES_H
