@@ -33,7 +33,12 @@ struct SekiTileOpsPass : impl::SekiTileOpsPassBase<SekiTileOpsPass> {
         for (mlir::TilingInterface op : toTile) {
             // Tile sizes mirror the iteration domain: [M, K] for seki.matmul.
             // [batch, M, K] for seki.batch_matmul.
-            llvm::SmallVector<mlir::OpFoldResult> tileSizes = mlir::seki::getSekiTileSizes(rewriter, op, info);
+            auto tileSizesOrErr = mlir::cast<mlir::seki::SekiTileableOpInterface>(op.getOperation()).getTileSizes(rewriter, info);
+            if (mlir::failed(tileSizesOrErr)) {
+                signalPassFailure();
+                return;
+            }
+            llvm::SmallVector<mlir::OpFoldResult> tileSizes = *tileSizesOrErr;
 
             mlir::scf::SCFTilingOptions options;
             options.setTileSizes(tileSizes);

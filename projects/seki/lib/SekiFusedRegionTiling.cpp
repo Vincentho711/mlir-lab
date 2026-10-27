@@ -86,7 +86,10 @@ mlir::LogicalResult tileFusedComputationOp(mlir::RewriterBase &rewriter, FusedCo
     llvm::SmallVector<mlir::Operation *> mainChain = getFusedComputationMainChain(op);
     // Tile the seed over its full iteration domain, both parallel and reduction dim together while it still lives inside
     // the region, reusing the exact same tile-size policy.
-    llvm::SmallVector<mlir::OpFoldResult> tileSizes = getSekiTileSizes(rewriter, seed, info);
+    auto tileSizesOrErr = mlir::cast<mlir::seki::SekiTileableOpInterface>(seed.getOperation()).getTileSizes(rewriter, info);
+    if (mlir::failed(tileSizesOrErr))
+        return mlir::failure();
+    llvm::SmallVector<mlir::OpFoldResult> tileSizes = *tileSizesOrErr;
     mlir::scf::SCFTilingOptions options;
     options.setTileSizes(tileSizes); // packages the slice strategy into the config struct tileUsingSCF reads.
     rewriter.setInsertionPoint(seed.getOperation()); // points to builder's cursor at exactly where seed (seki.matmul) currently sits.
