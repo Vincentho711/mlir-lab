@@ -115,57 +115,99 @@ mlir::LogicalResult tileFusedComputationOp(mlir::RewriterBase &rewriter, FusedCo
     llvm::SmallVector<mlir::scf::ForOp> loops;
     for (mlir::LoopLikeOpInterface loop : tilingResult->loops)
         loops.push_back(mlir::cast<mlir::scf::ForOp>(loop.getOperation()));
-    assert(loops.size() >= 2 && "expected at least one parallel loop and the reduction loop");
-    size_t parallelLoopIdx = loops.size() - 2;
-    mlir::scf::ForOp parallelLoop = loops[parallelLoopIdx];
-    mlir::scf::ForOp reductionLoop = loops.back();
+    assert(!loops.empty() && "expected at least one tile loop");
 
-    // tileUsingSCF does extract_slice/insert_slice work at the reduction loop, so per-tile slice parameters live on the
-    // reduction loop's own insert-before-yield.
-    mlir::tensor::InsertSliceOp seedInsertSlice = getLoopResultInsertSlice(reductionLoop);
+    // Whether the seed has a trailing reduction dimension determines where a tile's value is finished.
+    // With a reduction dim (e.g. seki.matmul's K), the parallel tile's result only exists transiently inside the reduction
+    // loop and is immediately folded back into a still-full-size accumulator.
+    // With no reduction dim at all (e.g. seki.softmax, whose S_k reduction is internal to the op itself, never expresses a
+    // tiling loop), the seed's own per-tile result is already final the instant the op runs.
+    llvm::SmallVector<mlir::utils::IteratorType> iteratorTypes = seed.getLoopIteratorTypes();
+    bool hasReductionDim = !iteratorTypes.empty() && iteratorTypes.back() == mlir::utils::IteratorType::reduction;
+    assert((!hasReductionDim || loops.size() >= 2) && "a seed with a reduction dimension also needs at least one parallel loop");
+
+    // Get the inner loop to preparefor inserting the "insert_slice" when it completes.
+    mlir::scf::ForOp innerLoop = loops.back();
+    // Determine the loop we splice the epilogue into and whose own yield we redirect/extend.
+    // If there is a reduction loop, like seki.matmul, loops = [Mloop, Kloop]:
+    // %1 = scf.for %m = %c0 to %c256 step %c128 iter_args(%acc = %C) -> tensor<256x256xf32> {   // loops[0] = Mloop
+    // %3 = scf.for %k = %c0 to %c256 step %c128 iter_args(%acc_k = %acc) -> tensor<256x256xf32> {  // loops[1] = Kloop = innerLoop
+    //     %A_tile = tensor.extract_slice %A[%m, %k] ...
+    //     %B_tile = tensor.extract_slice %B[%k, 0] ...
+    //     %C_tile = tensor.extract_slice %acc_k[%m, 0] [128, 256] [1, 1] : tensor<256x256xf32> to tensor<128x256xf32>
+    //     %4 = seki.matmul ins(%A_tile, %B_tile) outs(%C_tile) -> tensor<128x256xf32>
+    //     %inserted = tensor.insert_slice %4 into %acc_k[%m, 0] [128, 256] [1, 1] : tensor<128x256xf32> into tensor<256x256xf32>
+    //     scf.yield %inserted : tensor<256x256xf32>
+    //     }
+    //     scf.yield %3 : tensor<256x256xf32>   // this is spliceLoop's own yield
+    // }
+    // innerLoop = loops.back() = Kloop. spliceLoopIdx = loops.size() - 2 = 0 -> spliceLoop = loops[0] = Mloop.
+    // This is the real loop whose scf.yield %4 we go on to redirect.
+    //
+    // If it is a non-reduction loop, like seki.softmax, loops = [S_qLoop]
+    // %2 = scf.for %m = %c0 to %c256 step %c128 iter_args(%arg6 = %1) -> tensor<256x100xf32> {   // loops[0] = S_qLoop = innerLoop = spliceLoop
+    //     %extracted_slice = tensor.extract_slice %0[%m, 0] [128, 100] [1, 1] : tensor<256x100xf32> to tensor<128x100xf32>
+    //     %5 = seki.softmax %extracted_slice : tensor<128x100xf32> -> tensor<128x100xf32>
+    //     %inserted_slice = tensor.insert_slice %5 into %arg6[%m, 0] [128, 100] [1, 1] : tensor<128x100xf32> into tensor<256x100xf32>
+    //     scf.yield %inserted_slice : tensor<256x100xf32>
+    // }
+    // innerLoop = loops.back() = S_qLoop, sliceLoopIdx = loops.size() - 1 = 0 -> spliceLoop = loops[0] = S_qLoop.
+    size_t spliceLoopIdx = hasReductionDim ? loops.size() - 2 : loops.size() - 1;
+    mlir::scf::ForOp spliceLoop = loops[spliceLoopIdx];
+
+    // tileUsingSCF does extract_slice/insert_slice work at the innermost loop, so per-tile slice parameters live on
+    // its own insert-before-yield.
+    mlir::tensor::InsertSliceOp seedInsertSlice = getLoopResultInsertSlice(innerLoop);
     llvm::SmallVector<mlir::OpFoldResult> offsets = seedInsertSlice.getMixedOffsets();
     llvm::SmallVector<mlir::OpFoldResult> sizes = seedInsertSlice.getMixedSizes();
     llvm::SmallVector<mlir::OpFoldResult> strides = seedInsertSlice.getMixedStrides();
 
-    // Moves the cursor to after the scf.for {...} inside the parallelLoop, right before its scf.yield.
-    rewriter.setInsertionPointAfter(reductionLoop);
+    mlir::Value chainValue;
+    if (hasReductionDim) {
+        // Moves the cursor to after the scf.for {...} inside spliceLoop, right before its scf.yield.
+        rewriter.setInsertionPointAfter(innerLoop);
 
-    // sizes[parallelLoopIdx] (the M-tile's size) may be a Value computed via
-    // affine.min deep inside the reduction loop's body -- tileUsingSCF builds
-    // that clamp wherever getTiledImplementation is actually invoked, which
-    // happens to be there, even though the clamp only depends on this
-    // parallel loop's own induction variable. That inner-scoped value does
-    // not dominate uses outside the reduction loop. Since it's purely a
-    // function of information available right here (this loop's own
-    // induction variable, plus statically-known bounds), rebuild the
-    // identical clamp -- same min(tileSize, dimSize - offset) formula
-    // tileUsingSCF itself uses -- at this, dominance-safe scope instead of
-    // reusing the inner-scoped copy.
-    if (!mlir::getConstantIntValue(sizes[parallelLoopIdx])) {
-        mlir::AffineExpr d0, s0, s1;
-        mlir::bindDims(rewriter.getContext(), d0);
-        mlir::bindSymbols(rewriter.getContext(), s0, s1);
-        mlir::AffineMap minMap = mlir::AffineMap::get(1, 2, {s0 - d0, s1}, rewriter.getContext());
-        int64_t fullDimSize = mlir::cast<mlir::RankedTensorType>(op.getResult().getType()).getShape()[parallelLoopIdx];
-        sizes[parallelLoopIdx] = mlir::affine::makeComposedFoldedAffineMin(
-            rewriter, seedInsertSlice.getLoc(), minMap,
-            llvm::SmallVector<mlir::OpFoldResult>{offsets[parallelLoopIdx], rewriter.getIndexAttr(fullDimSize),
-                                                   tileSizes[parallelLoopIdx]});
+        // sizes[spliceLoopIdx] (the outer tile's size) may be a Value computed via
+        // affine.min deep inside innerLoop's body -- tileUsingSCF builds
+        // that clamp wherever getTiledImplementation is actually invoked, which
+        // happens to be there, even though the clamp only depends on this
+        // splice loop's own induction variable. That inner-scoped value does
+        // not dominate uses outside innerLoop. Since it's purely a
+        // function of information available right here (this loop's own
+        // induction variable, plus statically-known bounds), rebuild the
+        // identical clamp -- same min(tileSize, dimSize - offset) formula
+        // tileUsingSCF itself uses -- at this, dominance-safe scope instead of
+        // reusing the inner-scoped copy.
+        if (!mlir::getConstantIntValue(sizes[spliceLoopIdx])) {
+            mlir::AffineExpr d0, s0, s1;
+            mlir::bindDims(rewriter.getContext(), d0);
+            mlir::bindSymbols(rewriter.getContext(), s0, s1);
+            mlir::AffineMap minMap = mlir::AffineMap::get(1, 2, {s0 - d0, s1}, rewriter.getContext());
+            int64_t fullDimSize = mlir::cast<mlir::RankedTensorType>(op.getResult().getType()).getShape()[spliceLoopIdx];
+            sizes[spliceLoopIdx] = mlir::affine::makeComposedFoldedAffineMin(
+                rewriter, seedInsertSlice.getLoc(), minMap,
+                llvm::SmallVector<mlir::OpFoldResult>{offsets[spliceLoopIdx], rewriter.getIndexAttr(fullDimSize),
+                                                      tileSizes[spliceLoopIdx]});
+        }
+
+        // Get innerLoop's result, the full size before the slice.
+        auto fullResultType = mlir::cast<mlir::RankedTensorType>(innerLoop.getResult(0).getType());
+        // Get the full size result's type
+        auto tileType = mlir::cast<mlir::RankedTensorType>(mlir::tensor::ExtractSliceOp::inferResultType(fullResultType, sizes));
+        // Builds the new op %chainValue = tensor.extract_slice %e[%m, 0] [128, 256] [1, 1] : tensor<256x256xf32> to tensor<128x256xf32>
+        chainValue = mlir::tensor::ExtractSliceOp::create(rewriter, seedInsertSlice.getLoc(), tileType, innerLoop.getResult(0),
+                                                                      offsets, sizes, strides);
+        // The IR now looks like:
+        // %1 = scf.for %m = ... iter_args(%acc = %C) -> tensor<256x256xf32> {
+        //   %3 = scf.for %k = ... { ... }
+        //   %chainValue = tensor.extract_slice %3[%m, 0] [128, 256] [1, 1] : tensor<256x256xf32> to tensor<128x256xf32>
+        //   // relu etc. get spliced in right here, consuming %chainValue
+        //   scf.yield %3   // still the old value for now -- Case A/B rewrites this next
+    } else {
+        // No reduction loop to wait on, innerLoop is spliceLoop, and the seed's own per-tile result is already final.
+        rewriter.setInsertionPoint(seedInsertSlice);
+        chainValue = seedInsertSlice.getSource();
     }
-
-    // Get the reductionLoop's result, the full size before the slice.
-    auto fullResultType = mlir::cast<mlir::RankedTensorType>(reductionLoop.getResult(0).getType());
-    // Get the full size result's type
-    auto tileType = mlir::cast<mlir::RankedTensorType>(mlir::tensor::ExtractSliceOp::inferResultType(fullResultType, sizes));
-    // Builds the new op %chainValue = tensor.extract_slice %e[%m, 0] [128, 256] [1, 1] : tensor<256x256xf32> to tensor<128x256xf32>
-    mlir::Value chainValue = mlir::tensor::ExtractSliceOp::create(rewriter, seedInsertSlice.getLoc(), tileType, reductionLoop.getResult(0),
-                                                                  offsets, sizes, strides);
-    // The IR now looks like:
-    // %1 = scf.for %m = ... iter_args(%acc = %C) -> tensor<256x256xf32> {
-    //   %3 = scf.for %k = ... { ... }
-    //   %chainValue = tensor.extract_slice %3[%m, 0] [128, 256] [1, 1] : tensor<256x256xf32> to tensor<128x256xf32>
-    //   // relu etc. get spliced in right here, consuming %chainValue
-    //   scf.yield %3   // still the old value for now -- Case A/B rewrites this next
 
     mlir::IRMapping tileMapping;
     tileMapping.map(mainChain.front()->getResult(0), chainValue);
@@ -186,13 +228,22 @@ mlir::LogicalResult tileFusedComputationOp(mlir::RewriterBase &rewriter, FusedCo
     mlir::Value groupResult;
     mlir::Operation *finalLoopOp;
     if (finalType.getElementType() == chainValueType.getElementType()) {
-        // Case A: the chain doesn't change element type, insert the reduction loop's own result at the same tile offsets, and feed that into
-        // the parallel loop's own yield instead of the bare reduction-loop result.
-        auto newInsertSlice = mlir::tensor::InsertSliceOp::create(rewriter, seedInsertSlice.getLoc(), finalTileResult,
-                                                                 reductionLoop.getResult(0), offsets,
-                                                                 sizes, strides);
-        auto yieldOp = mlir::cast<mlir::scf::YieldOp>(parallelLoop.getBody()->getTerminator());
-        rewriter.modifyOpInPlace(yieldOp, [&] { yieldOp->setOperand(0, newInsertSlice.getResult()); });
+        // Case A: the chain doesn't change element type.
+        if (hasReductionDim) {
+            // Insert innerLoop's own result at the same tile offsets and feed that into spliceLoop's own yield instead
+            // of the bare innerLoop result. 
+            auto newInsertSlice = mlir::tensor::InsertSliceOp::create(rewriter, seedInsertSlice.getLoc(), finalTileResult,
+                                                                      innerLoop.getResult(0), offsets,
+                                                                      sizes, strides);
+            auto yieldOp = mlir::cast<mlir::scf::YieldOp>(spliceLoop.getBody()->getTerminator());
+            rewriter.modifyOpInPlace(yieldOp, [&] { yieldOp->setOperand(0, newInsertSlice.getResult()); });
+        } else {
+            // innerLoop = spliceLoop, redirect the seed's own insert_slice in place to write the epilogue's result instead of seed's
+            // bare result. 
+            auto newInsertSlice = mlir::tensor::InsertSliceOp::create(rewriter, seedInsertSlice.getLoc(), finalTileResult, seedInsertSlice.getDest(),
+                                                                      offsets, sizes, strides);
+            rewriter.replaceOp(seedInsertSlice, newInsertSlice.getResult());
+        }
         groupResult = tilingResult -> replacements[0];
         finalLoopOp = loops[0].getOperation();
     } else {
@@ -212,7 +263,7 @@ mlir::LogicalResult tileFusedComputationOp(mlir::RewriterBase &rewriter, FusedCo
 
         size_t origNumResults = loops[0].getNumResults();
         llvm::SmallVector<mlir::scf::ForOp> newLoops = mlir::replaceLoopNestWithNewYields(
-            rewriter, llvm::MutableArrayRef<mlir::scf::ForOp>(loops).take_front(parallelLoopIdx + 1),
+            rewriter, llvm::MutableArrayRef<mlir::scf::ForOp>(loops).take_front(spliceLoopIdx + 1),
             mlir::ValueRange{newDest}, newYieldFn, /*replaceIterOperandUsesInLoop=*/false);
         groupResult = newLoops.front()->getResult(origNumResults);
         finalLoopOp = newLoops.front().getOperation();
