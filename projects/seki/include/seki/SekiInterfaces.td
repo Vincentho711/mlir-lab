@@ -44,6 +44,7 @@ def SekiEpilogueFusableOpInterface : OpInterface<"SekiEpilogueFusableOpInterface
         absorbed by SekiFuseOpsPass's epilogue fusion pattern into a seki.fused_computation region,
         provided they have a single result and exactly one operand by seki.matmul or an
         existing seki.fused_computation (all other operands become new group inputs).
+        Mutually exclusive with SekiFusionSeedOpInterface.
         Contract for implementors: the op must be shape-preserving with respect to whichever operand
         is the "chain" value (the output tensor shape must exactly match that operand's shape; element
         type may differ, as with seki.cast). This is required by --seki-tile-ops's region-tiling step,
@@ -53,6 +54,19 @@ def SekiEpilogueFusableOpInterface : OpInterface<"SekiEpilogueFusableOpInterface
     let cppNamespace = "::mlir::seki";
 }
 
+def SekiFusionSeedOpInterface : OpInterface<"SekiFusionSeedOpInterface"> {
+    let description = [{
+        Marker interface with no required methods. Ops implementing this interface may become the first body
+        op (the "seed") of a brand-new seki.fused_computation region, i.e. SekiFuseOpsPass's epilogue fusion
+        pattern may root a new group at this op, absorbing whatever SekiEpilogueFusableOpInterface ops consume
+        its result.
+        Deliberately separate from SekiTileableOpInterface: every seed also needs to be standalone-tileable, but
+        not every standalone-tileable op is a valid seed. Ops like seki.ew_unary/ew_binary are tileable on their
+        own but must never seed a new group, they only grow an existing group via SekiEpilogueFusableOpInterface.
+        An op must implement at most one of SekiFusionSeedOpInterface or SekiEpilogueFusableOpInterface, never both.
+    }];
+    let cppNamespace = "::mlir::seki";
+}
 def SekiExecUnitOpInterface : OpInterface<"SekiExecUnitOpInterface"> {
     let description = [{
         Interface implemented by all seki ops that require specific hardware execution units.

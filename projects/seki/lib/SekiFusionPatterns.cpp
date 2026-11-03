@@ -73,7 +73,7 @@ struct EpilogueFusionPattern : OpInterfaceRewritePattern<SekiEpilogueFusableOpIn
         llvm::SmallVector<Operation *> bodyOps;
 
         Operation *predDefOp = chainOperand.getDefiningOp();
-        if (mlir::isa<SekiTileableOpInterface>(predDefOp)) {
+        if (mlir::isa<SekiFusionSeedOpInterface>(predDefOp)) {
             // No existing group, the matmul itself becomes the first body op of the fused_computation.
             groupInputs.assign(predDefOp->getOperands().begin(), predDefOp->getOperands().end());
             bodyOps.push_back(predDefOp);
@@ -154,7 +154,7 @@ struct EpilogueFusionPattern : OpInterfaceRewritePattern<SekiEpilogueFusableOpIn
         rewriter.replaceOp(op, fused.getResult());
 
         // Erase the old predecesser only if it was a bare tileable seed.
-        if (mlir::isa<SekiTileableOpInterface>(predDefOp))
+        if (mlir::isa<SekiFusionSeedOpInterface>(predDefOp))
             rewriter.eraseOp(predDefOp);
 
         return success();
@@ -164,7 +164,7 @@ private:
         if (!v.hasOneUse())
             return false;
         Operation *def = v.getDefiningOp();
-        return mlir::isa_and_nonnull<SekiTileableOpInterface, FusedComputationOp>(def);
+        return mlir::isa_and_nonnull<SekiFusionSeedOpInterface, FusedComputationOp>(def);
     }
 };
 

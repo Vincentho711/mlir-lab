@@ -26,6 +26,7 @@ def Seki_MatmulOp : SekiOp<"matmul", [
         ["getIterationDomain", "getLoopIteratorTypes",
          "getResultTilePosition", "getTiledImplementation"]>,
     DeclareOpInterfaceMethods<SekiTileableOpInterface>,
+    SekiFusionSeedOpInterface,
     AllTypesMatch<["C", "result"]>]> {
     let summary = "Matrix multiply-accumulate: C_out = A * B + C_in";
     let arguments = (ins
@@ -76,6 +77,7 @@ def Seki_BatchMatmulOp : SekiOp<"batch_matmul", [
         ["getIterationDomain", "getLoopIteratorTypes",
          "getResultTilePosition", "getTiledImplementation"]>,
     DeclareOpInterfaceMethods<SekiTileableOpInterface>,
+    SekiFusionSeedOpInterface,
     AllTypesMatch<["C", "result"]>]> {
     let summary = "Batched matrix multiply-accumulate: C_out = A * B + C_in, with leading batch dim";
     let arguments = (ins
@@ -96,7 +98,8 @@ def Seki_SoftmaxOp : SekiOp<"softmax", [
     Pure, SameOperandsAndResultType, DeclareOpInterfaceMethods<SekiExecUnitOpInterface>,
     DeclareOpInterfaceMethods<TilingInterface,
     ["getIterationDomain", "getLoopIteratorTypes", "getResultTilePosition", "getTiledImplementation"]>,
-    DeclareOpInterfaceMethods<SekiTileableOpInterface>]> {
+    DeclareOpInterfaceMethods<SekiTileableOpInterface>,
+    SekiFusionSeedOpInterface]> {
     // Row wise softmax: normalises the last axis (S_k, the reduction axis)
     // into a probability distribution, independently per row of the first axis (S_q, the parallel axis).
     // Rank 2 only for now, a leading batch dim for multi-head attenteion is deferred. 
