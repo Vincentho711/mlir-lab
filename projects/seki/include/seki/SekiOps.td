@@ -45,10 +45,14 @@ def Seki_MatmulOp : SekiOp<"matmul", [
 
 def Seki_EwUnaryOp : SekiOp<"ew_unary",
     [Pure, SameOperandsAndResultType, SekiEwFnOpInterface, SekiEpilogueFusableOpInterface,
-     DeclareOpInterfaceMethods<SekiExecUnitOpInterface>]> {
+     DeclareOpInterfaceMethods<SekiExecUnitOpInterface>,
+     DeclareOpInterfaceMethods<TilingInterface,
+         ["getIterationDomain", "getLoopIteratorTypes",
+          "getResultTilePosition", "getTiledImplementation"]>,
+     DeclareOpInterfaceMethods<SekiTileableOpInterface>]> {
     let summary = "Unary elementwise op on a tensor";
-    let arguments = (ins Seki_UnaryFnAttr:$fn, AnyTensor:$input);
-    let results   = (outs AnyTensor:$output);
+    let arguments = (ins Seki_UnaryFnAttr:$fn, AnyRankedTensor:$input);
+    let results   = (outs AnyRankedTensor:$output);
     let assemblyFormat = "`<` $fn `>` $input attr-dict `:` type($input)";
     let hasVerifier = 1;
 }

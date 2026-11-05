@@ -399,6 +399,56 @@ mlir::MutableOperandRange BatchMatmulOp::getDpsInitsMutable() {
     return MutableOperandRange(getOperation(), /*start=*/2, /*length=*/1);
 }
 
+llvm::SmallVector<mlir::utils::IteratorType> EwUnaryOp::getLoopIteratorTypes() {
+    // Every dimension is independent and parallel -- no reduction dimension
+    // exists for a pure elementwise op (unlike seki.matmul's K, or even
+    // seki.softmax's implicit S_k).
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    return llvm::SmallVector<mlir::utils::IteratorType>(
+        inputType.getRank(), mlir::utils::IteratorType::parallel);
+}
+
+llvm::SmallVector<mlir::Range> EwUnaryOp::getIterationDomain(mlir::OpBuilder &b) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    mlir::OpFoldResult zero = b.getIndexAttr(0);
+    mlir::OpFoldResult one = b.getIndexAttr(1);
+    llvm::SmallVector<mlir::Range> domain;
+    for (int64_t dimSize : inputType.getShape())
+        domain.push_back(mlir::Range{zero, b.getIndexAttr(dimSize), one});
+    return domain;
+}
+
+mlir::FailureOr<mlir::TilingResult> EwUnaryOp::getTiledImplementation(mlir::OpBuilder &b, llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                                                      llvm::ArrayRef<mlir::OpFoldResult> sizes) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    llvm::SmallVector<mlir::OpFoldResult> strides(inputType.getRank(), b.getIndexAttr(1));
+    auto sliceType = mlir::cast<mlir::RankedTensorType>(
+        mlir::tensor::ExtractSliceOp::inferResultType(inputType, sizes));
+    mlir::Value inputSlice = mlir::tensor::ExtractSliceOp::create(
+        b, getLoc(), sliceType, getInput(), offsets, sizes, strides);
+
+    auto tiledOp = EwUnaryOp::create(b, getLoc(), inputSlice.getType(), getFnAttr(), inputSlice);
+
+    return mlir::TilingResult{{tiledOp}, {tiledOp.getResult()}, {inputSlice.getDefiningOp()}};
+}
+
+mlir::LogicalResult EwUnaryOp::getResultTilePosition(mlir::OpBuilder &b, unsigned resultNumber, llvm::ArrayRef<mlir::OpFoldResult> offsets, llvm::ArrayRef<mlir::OpFoldResult> sizes,
+                                                     llvm::SmallVector<mlir::OpFoldResult> &resultOffsets, llvm::SmallVector<mlir::OpFoldResult> &resultSizes) {
+    // SameOperandsAndResultType: the output tile sits at exactly the same
+    // position as the input tile -- no iteration-domain-to-tensor-coordinate
+    // remapping needed, unlike seki.matmul.
+    resultOffsets = llvm::SmallVector<mlir::OpFoldResult>(offsets);
+    resultSizes = llvm::SmallVector<mlir::OpFoldResult>(sizes);
+    return mlir::success();
+}
+
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> EwUnaryOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    // No M/K/N asymmetry for a pure elementwise op -- every dimension gets
+    // the same hardware tile size.
+    return llvm::SmallVector<mlir::OpFoldResult>(inputType.getRank(), b.getIndexAttr(info.getMACRows()));
+}
+
 mlir::LogicalResult EwUnaryOp::verify() {
     auto inputType = mlir::cast<mlir::TensorType>(getInput().getType());
     if (!mlir::isa<mlir::FloatType>(inputType.getElementType()))

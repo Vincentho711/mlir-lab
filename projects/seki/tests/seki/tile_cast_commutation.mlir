@@ -43,17 +43,21 @@ func.func @batch_matmul_q_cast(%Q: tensor<2x256x512xf32>, %K: tensor<2x512x256xb
 }
 
 // -----
-// Test 3: the cast feeds seki.ew_unary<relu>, not the tiled matmul directly; the second matmul's extract_slice sources
-// the relu result, one hop away from the cast. Pattern only matches an immediate cast-of-source.
+// Test 3: the cast feeds seki.ew_unary<relu>, not the tiled matmul directly.
+// seki.ew_unary< relu> is standalone-tileable, its own getTiledImplementation slices %t_bf16
+// itself, producing extract_slice(cast(%t)).
 // CHECK-LABEL: func.func @cast_before_relu_not_commuted
 // CHECK: scf.for
 // CHECK: scf.for
-// CHECK: seki.cast {{.*}} : tensor<256x256xf32> -> tensor<256x256xbf16>
-// CHECK: seki.ew_unary< relu> {{.*}} : tensor<256x256xbf16>
+// CHECK: seki.matmul
+// CHECK: tensor.empty
 // CHECK: scf.for
 // CHECK: scf.for
-// CHECK: tensor.extract_slice {{.*}} : tensor<256x256xbf16> to tensor<128x128xbf16>
-// CHECK-NOT: seki.cast {{.*}} tensor<128x128xf32>
+// CHECK: tensor.extract_slice {{.*}} : tensor<256x256xf32> to tensor<128x128xf32>
+// CHECK-NEXT: seki.cast {{.*}} : tensor<128x128xf32> -> tensor<128x128xbf16>
+// CHECK-NEXT: seki.ew_unary< relu> {{.*}} : tensor<128x128xbf16>
+// CHECK: scf.for
+// CHECK: scf.for
 // CHECK: seki.matmul
 func.func @cast_before_relu_not_commuted(%A: tensor<256x256xbf16>, %B: tensor<256x256xbf16>,
                                          %Cacc: tensor<256x256xf32>, %D: tensor<256x256xbf16>,
