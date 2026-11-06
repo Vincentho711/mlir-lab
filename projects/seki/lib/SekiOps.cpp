@@ -639,6 +639,78 @@ llvm::SmallVector<mlir::seki_hw::HardwareUnit> EwUnaryOp::getRequiredUnits() {
     return {mlir::seki_hw::HardwareUnit::VecEngine};
 }
 
+llvm::SmallVector<mlir::utils::IteratorType> EwBinaryOp::getLoopIteratorTypes() {
+    // Every dimension is independent and parallel, no reduction dimension exists for pure elementwise op.
+    auto lhsType = mlir::cast<mlir::RankedTensorType>(getLhs().getType());
+    return llvm::SmallVector<mlir::utils::IteratorType>(
+        lhsType.getRank(), mlir::utils::IteratorType::parallel
+    );
+}
+
+// If this op's computation were expressed as a lop nest, what are the bounds of each loop?
+// It returns a SmallVector<Range>, one {offset, size, stride} triple per logical loop the op needs.
+// The results will be used by scf::tileUsingSCF, it takes each Range's size (e.g. 256, then 512) and divide
+// it by the corresponding entry from getTileSize() (128, 128) to get the trip count for that loop level,
+// 256/128 = 2 iterations outer, 512/128 = 4 iterations inner.
+llvm::SmallVector<mlir::Range> EwBinaryOp::getIterationDomain(mlir::OpBuilder &b) {
+    // One entry per rank
+    // E.g. lhs : tensor<256x512xf32>
+    auto lhsType = mlir::cast<mlir::RankedTensorType>(getLhs().getType());
+    auto lhsShape = lhsType.getShape(); // lhs = ArrayRef<int64_t>{256, 512}
+    mlir::OpFoldResult zero = b.getIndexAttr(0);
+    mlir::OpFoldResult one = b.getIndexAttr(1);
+    // Iterate through each dimension of the LHS shape to create {offset, size, stride} for each dimension.
+    llvm::SmallVector<mlir::Range> domain;
+    for (int64_t dimSize : lhsShape)
+        domain.push_back(mlir::Range{zero, b.getIndexAttr(dimSize), one});
+    return domain;
+}
+
+// Slice the operands down to just this tile, build a smaller instance of the op itself on those slices, and hand
+// back the result.
+mlir::FailureOr<mlir::TilingResult> EwBinaryOp::getTiledImplementation(mlir::OpBuilder &b, llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                                                       llvm::ArrayRef<mlir::OpFoldResult> sizes) {
+    auto lhsType = mlir::cast<mlir::RankedTensorType>(getLhs().getType()); // tensor<256x512xf32>
+    llvm::SmallVector<mlir::OpFoldResult> strides(lhsType.getRank(), b.getIndexAttr(1)); // strides = [1, 1]
+    auto sliceType = mlir::cast<mlir::RankedTensorType>(
+        mlir::tensor::ExtractSliceOp::inferResultType(lhsType, sizes)
+    ); // tensor<128x128xf32>
+
+    mlir::Value lhsSlice = mlir::tensor::ExtractSliceOp::create(
+        b, getLoc(), sliceType, getLhs(), offsets, sizes, strides
+    ); // lhsSlice = tensor.extract_slice %lhs[128, 256] [128, 128] [1, 1] : tensor<256x512xf32> to tensor<128x128xf32>
+    mlir::Value rhsSlice = mlir::tensor::ExtractSliceOp::create(
+        b, getLoc(), sliceType, getRhs(), offsets, sizes, strides
+    ); // same slice, same offsets/sizes, on %rhs
+    auto tiledOp = EwBinaryOp::create(b, getLoc(), lhsSlice.getType(), getFnAttr(), lhsSlice, rhsSlice); // tiledOp = seki.ew_binary<fn> %lhsSlice, %rhsSlice : tensor<128x128xf32>
+
+    // struct TilingResult {SmallVector<Operation *> tileOps; SmallVector<Value> tiledValues; SmallVector<Operation *> generatedSlice;}
+    // tiledOps, the new op(s) created (EwBinarOp instance)
+    // tiledValues, which of those ops' results standin for this iteration's slice of the overall answer. The framework takes this value amd using getResultTilePosition's offset,
+    // wraps it in a tensor.insert_slice back into the full output tensor. 
+    // generatedSlices, the slice (extrac_slice ops) we created along the way.
+    // E.g. the two tensor.extract_slice ops inside getTiledImplementation, and listing both here tells the framework "these are new, trackable slices, canonicalize them,
+    // and consider them as fusion candidates."
+    return mlir::TilingResult{{tiledOp}, {tiledOp.getResult()}, {lhsSlice.getDefiningOp(), rhsSlice.getDefiningOp()}};
+}
+
+// Where in the full output tensor does this tile's result belong?
+// The framework calls it once per tile, right after getTiledImplementation produces the tile's result value, then uses resultOffsets/resultSizes to
+// build the tensor.insert_slice that stitches the small tile result back into the correct position of the full-sized output.
+// For EwBinary/EwUnaryOp, resultOffsets = offsets; resultSizes = sizes, no transformation at all. 
+mlir::LogicalResult EwBinaryOp::getResultTilePosition(mlir::OpBuilder &b, unsigned resultNumber, llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                                      llvm::ArrayRef<mlir::OpFoldResult> sizes, llvm::SmallVector<mlir::OpFoldResult> &resultOffsets, llvm::SmallVector<mlir::OpFoldResult> &resultSizes) {
+    // SameOperandsAndResultType: the output tile sits at exactly the same position as the input tiles.
+    resultOffsets = llvm::SmallVector<mlir::OpFoldResult>(offsets);
+    resultSizes = llvm::SmallVector<mlir::OpFoldResult>(sizes);
+    return mlir::success();
+}
+
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> EwBinaryOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    auto lhsType = mlir::cast<mlir::RankedTensorType>(getLhs().getType());
+    return llvm::SmallVector<mlir::OpFoldResult>(lhsType.getRank(), b.getIndexAttr(info.getMACRows()));
+}
+
 llvm::SmallVector<mlir::seki_hw::HardwareUnit> EwBinaryOp::getRequiredUnits() {
     return {mlir::seki_hw::HardwareUnit::VecEngine};
 }

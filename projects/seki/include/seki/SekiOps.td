@@ -59,10 +59,14 @@ def Seki_EwUnaryOp : SekiOp<"ew_unary",
 
 def Seki_EwBinaryOp : SekiOp<"ew_binary",
     [Pure, SameOperandsAndResultType, SekiEwFnOpInterface, SekiEpilogueFusableOpInterface,
-     DeclareOpInterfaceMethods<SekiExecUnitOpInterface>]> {
+     DeclareOpInterfaceMethods<SekiExecUnitOpInterface>,
+     DeclareOpInterfaceMethods<TilingInterface,
+         ["getIterationDomain", "getLoopIteratorTypes",
+          "getResultTilePosition", "getTiledImplementation"]>,
+     DeclareOpInterfaceMethods<SekiTileableOpInterface>]> {
     let summary = "Binary elementwise op on tensors";
-    let arguments = (ins Seki_BinaryFnAttr:$fn, AnyTensor:$lhs, AnyTensor:$rhs);
-    let results   = (outs AnyTensor:$output);
+    let arguments = (ins Seki_BinaryFnAttr:$fn, AnyRankedTensor:$lhs, AnyRankedTensor:$rhs);
+    let results   = (outs AnyRankedTensor:$output);
     let assemblyFormat = "`<` $fn `>` $lhs `,` $rhs attr-dict `:` type($lhs)";
 }
 
