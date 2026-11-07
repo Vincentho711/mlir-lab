@@ -4,6 +4,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 
 #define GET_OP_CLASSES // Emit method bodies like build(), print(), ...
 #include "seki/SekiOps.cpp.inc"
@@ -512,6 +513,86 @@ mlir::LogicalResult BatchMatmulOp::verify() {
     return mlir::success();
 }
 
+llvm::SmallVector<mlir::utils::IteratorType> BroadcastOp::getLoopIteratorTypes() {
+    // Iteration domain is anchored  on the output's rank, broadcast produces a tensor with
+    // more dimensions that it consumes. Every output dimension is independent and parallel, no reduction,
+    // just replication.
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    return llvm::SmallVector<mlir::utils::IteratorType>(
+        outputType.getRank(), mlir::utils::IteratorType::parallel
+    );
+}
+
+llvm::SmallVector<mlir::Range> BroadcastOp::getIterationDomain(mlir::OpBuilder &b) {
+    // One entry {offset, size, stride} per output dimension, each spanning the output's own full extent.
+    // E.g. output : tensor<4x8x512x512xf32> -> domain [Range{0,4,1},Range{0,8,1},Range{0,512,1},Range{0,512,1}]
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    mlir::OpFoldResult zero = b.getIndexAttr(0);
+    mlir::OpFoldResult one = b.getIndexAttr(1);
+    llvm::SmallVector<mlir::Range> domain;
+    for (int64_t dimSize : outputType.getShape())
+        domain.push_back(mlir::Range{zero, b.getIndexAttr(dimSize), one});
+    return domain;
+}
+
+mlir::FailureOr<mlir::TilingResult> BroadcastOp::getTiledImplementation(mlir::OpBuilder &b, llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                                                        llvm::ArrayRef<mlir::OpFoldResult> sizes) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    llvm::ArrayRef<int64_t> dims = getBroadcastDims(); // dims[i] = which output dim input dim i maps to
+    // E.g. input: tensor<512x512xf32>, output : tensor<4x8x512x512xf32>, broadcast_dims = [2, 3].
+    // Input dim 0 (size 512) maps to output dim 2 (also size 512)
+    // Loop through each input dimension
+    llvm::SmallVector<mlir::OpFoldResult> inputOffsets, inputSizes;
+    for (int64_t i = 0; i < inputType.getRank(); ++i) {
+        // Comparing input and output dims sizes to work out whether an input dim is being broadcast.
+        // 1. Sizes match (input.shape[i] == output.shape[d])
+        // When we are building a tile, for say offsets=[0,0,256,384],sizes=[4,8,128,128] (output space), dim 2's tile is offset=256, size=128,
+        // since input dim 0 is output dim 2 with no actual duplication, the input needs exactly that [256:384] slice, copy straight through.
+        // 2. Sizes dont' match (input.shape[i] == 1, output.shape[d] > 1), this dim is being broadcast.
+        // The single input is replicated across every position of that output dim, no matter which output tile we are building. Always read index 0, size 1.
+        int64_t outDim = dims[i];
+        if (inputType.getDimSize(i) == outputType.getDimSize(outDim)) {
+            // Not broadcast, just relocate, pass the output tile's own offset/size straight through.
+            inputOffsets.push_back(offsets[outDim]);
+            inputSizes.push_back(sizes[outDim]);
+        } else {
+            // Genuine broadcast, input dim size 1, output dim size > 1.
+            // E.g. %x : tensor<1xf32> holding a single value (say 3.0), broadcast up to tensor<300xf32>.
+            // Semantically, this produces 300 copies of the one value : [3.0, 3.0, ...]. inputShape[0] = 1, output.shape[0] = 300.
+            // When tiling 30 at tile-size 128, produces 3 output tiles: offsets[0]/size[128], offsets=[128]/sizes=[128], offsets=[256]/sizes=[44].
+            // Tile 1, needs the value at... where, in a tensor that only has one element?
+            // Tile 2, needs the value at position 128? There is no position 128. %x only has index 0.
+            // Tile 3, same problem.
+            // This is no sliding window bcause the input doesn't have elements to slide across, it has exactly 1. Every single output tile, no matter which 128
+            // chunk it covers, needs the same input value: index 0, size 1.
+            inputOffsets.push_back(b.getIndexAttr(0));
+            inputSizes.push_back(b.getIndexAttr(1));
+        }
+    }
+
+    llvm::SmallVector<mlir::OpFoldResult> inputStrides(inputType.getRank(), b.getIndexAttr(1));
+    auto inputSliceType = mlir::cast<mlir::RankedTensorType>(
+        mlir::tensor::ExtractSliceOp::inferResultType(inputType, inputSizes));
+    mlir::Value inputSlice = mlir::tensor::ExtractSliceOp::create(
+        b, getLoc(), inputSliceType, getInput(), inputOffsets, inputSizes, inputStrides);
+    // inputSlice = tensor.extract_slice %mask[256, 384] [128, 128] [1, 1] : tensor<512x512xf32> to tensor<128x128xf32>
+
+    // Build the tiled broadcast's own result type directly from the output-side `sizes` we were given, there's no existing output-shaped value to slice
+    // from (broadcast has no destination operand), so the shape has to be constructed explicitly, dimension by dimension.
+    llvm::SmallVector<int64_t> outputTileShape;
+    for (mlir::OpFoldResult size : sizes)
+        outputTileShape.push_back(
+            mlir::getConstantIntValue(size).value_or(mlir::ShapedType::kDynamic));
+    auto outputTileType = mlir::RankedTensorType::get(outputTileShape, outputType.getElementType());
+    // outputTileType = tensor<4x8x128x128xf32>
+
+    // broadcast_dims itself is unchanged: it's an index-based mapping (which dimension maps to which), not a size-based one, so the same attribute is
+    // valid for the smaller tiled op too.
+    auto tiledOp = BroadcastOp::create(b, getLoc(), outputTileType, inputSlice, getBroadcastDimsAttr());
+
+    return mlir::TilingResult{{tiledOp}, {tiledOp.getResult()}, {inputSlice.getDefiningOp()}};
+}
 
 mlir::LogicalResult BroadcastOp::verify() {
     auto in  = mlir::cast<mlir::RankedTensorType>(getInput().getType());
@@ -523,10 +604,20 @@ mlir::LogicalResult BroadcastOp::verify() {
                << ") must equal input rank (" << in.getRank() << ")";
     if (out.getRank() < in.getRank())
         return emitOpError("output rank must be >= input rank");
-    for (auto [i, d] : llvm::enumerate(dims))
+    for (auto [i, d] : llvm::enumerate(dims)) {
         if (d < 0 || d >= out.getRank())
             return emitOpError("broadcast_dims[") << i << "]=" << d
                    << " out of range for output rank " << out.getRank();
+        // Every mapped dim must either match the output size exactly, relocated, not broadcast, or be a genuine
+        // size-1 broadcast source (replicated across the output dimension). Anything else, input size 5 maps to
+        // output size 10, isn't a valid broadcast.
+        int64_t inSize = in.getDimSize(i), outSize = out.getDimSize(d);
+        if (inSize != outSize && inSize != 1)
+            return emitOpError("broadcast_dims[") << i << "]=" << d
+                   << ": input dim " << i << " has size " << inSize
+                   << ", which must either equal output dim " << d
+                   << "'s size (" << outSize << ") or be 1";
+    }
     return mlir::success();
 }
 

@@ -118,7 +118,12 @@ def Seki_SoftmaxOp : SekiOp<"softmax", [
     let hasVerifier = 1;
 }
 
-def Seki_BroadcastOp : SekiOp<"broadcast", [Pure]> {
+def Seki_BroadcastOp : SekiOp<"broadcast", [
+    Pure,
+    DeclareOpInterfaceMethods<TilingInterface,
+        ["getIterationDomain", "getLoopIteratorTypes",
+         "getResultTilePosition", "getTiledImplementation"]>,
+    DeclareOpInterfaceMethods<SekiTileableOpInterface>]> {
     let summary = "Broadcast tensor along specified dimensions";
     let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$broadcast_dims);
     let results   = (outs AnyRankedTensor:$output);
