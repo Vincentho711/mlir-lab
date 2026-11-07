@@ -594,6 +594,19 @@ mlir::FailureOr<mlir::TilingResult> BroadcastOp::getTiledImplementation(mlir::Op
     return mlir::TilingResult{{tiledOp}, {tiledOp.getResult()}, {inputSlice.getDefiningOp()}};
 }
 
+mlir::LogicalResult BroadcastOp::getResultTilePosition(mlir::OpBuilder &b, unsigned resultNumber, llvm::ArrayRef<mlir::OpFoldResult> offsets, llvm::ArrayRef<mlir::OpFoldResult> sizes,
+                                                       llvm::SmallVector<mlir::OpFoldResult> &resultOffsets, llvm::SmallVector<mlir::OpFoldResult> &resultSizes) {
+    // Broadcast's iteration domain is alreaydy the output's own shape
+    resultOffsets = llvm::SmallVector<mlir::OpFoldResult>(offsets);
+    resultSizes = llvm::SmallVector<mlir::OpFoldResult>(sizes);
+    return mlir::success();
+}
+
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> BroadcastOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    return llvm::SmallVector<mlir::OpFoldResult>(outputType.getRank(), b.getIndexAttr(info.getMACRows()));
+}
+
 mlir::LogicalResult BroadcastOp::verify() {
     auto in  = mlir::cast<mlir::RankedTensorType>(getInput().getType());
     auto out = mlir::cast<mlir::RankedTensorType>(getOutput().getType());

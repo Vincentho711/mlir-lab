@@ -368,10 +368,20 @@ struct BroadcastLiftingPattern : mlir::OpRewritePattern<mlir::linalg::BroadcastO
     using OpRewritePattern::OpRewritePattern;
 
     mlir::LogicalResult matchAndRewrite(mlir::linalg::BroadcastOp op, mlir::PatternRewriter &rewriter) const override {
-        // getDenseI64ArrayAttr wraps ArrayRef<int64_t> into the DenseI64ArrayAttr that seki.broadcast's broadcast_dims 
-        // parameter expects.
+        // linalg.broadcast's `dimensions` lists which output dims are new, seki.broadcast's `broadcast_dims` lists per input dim,
+        // which output dim it maps to. Convert by taking the complement. 
+        // E.g. linalg.broadcast ins(tensor<512x512xf32>) outs(tensor<4x8x512x512xf32>)
+        //      dimensions = [0, 1] (output dims 0,1 are new: the 4 and 8) ->
+        //      seki.broadcast broadcast_dims = [2, 3] (input dims 0,1 map to output dims 2,3, the preserved 512x512)
+        llvm::ArrayRef<int64_t> newDims = op.getDimensions();
+        auto outputType = mlir::cast<mlir::RankedTensorType>(op.getInit().getType());
+        llvm::SmallVector<int64_t> broadcastDims;
+        for (int64_t outDim = 0; outDim < outputType.getRank(); ++outDim)
+        if (!llvm::is_contained(newDims, outDim))
+            broadcastDims.push_back(outDim);
+
         rewriter.replaceOpWithNewOp<mlir::seki::BroadcastOp>(
-            op, op.getInit().getType(), op.getInput(), rewriter.getDenseI64ArrayAttr(op.getDimensions())
+            op, op.getInit().getType(), op.getInput(), rewriter.getDenseI64ArrayAttr(broadcastDims)
         );
         return mlir::success();
     }

@@ -91,7 +91,7 @@ func.func @reduce_sum(%input: tensor<819x392xf32>, %output: tensor<819xf32>) -> 
 // Check that linalg.broadcast -> seki.broadcast
 // CHECK-LABEL: func.func @broadcast
 // CHECK:       seki.broadcast
-// CHECK-SAME:  broadcast_dims = [0, 1]
+// CHECK-SAME:  broadcast_dims = [2, 3]
 // CHECK-NOT:   linalg.broadcast
 func.func @broadcast(%input: tensor<512x512xf32>,
                      %output: tensor<4x8x512x512xf32>) -> tensor<4x8x512x512xf32> {
