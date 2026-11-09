@@ -634,6 +634,89 @@ mlir::LogicalResult BroadcastOp::verify() {
     return mlir::success();
 }
 
+llvm::SmallVector<mlir::utils::IteratorType> TransposeOp::getLoopIteratorTypes() {
+    // Anchored on output's rank. Each dimension is independent and parallel, transpose
+    // just moves data around, never accumulates/reduces.
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    return llvm::SmallVector<mlir::utils::IteratorType>(outputType.getRank(), mlir::utils::IteratorType::parallel);
+}
+
+llvm::SmallVector<mlir::Range> TransposeOp::getIterationDomain(mlir::OpBuilder &b) {
+    // One entry per output dim, each spanning its own full extent.
+    // E.g. output: tensor<512x256x384xf32> -> domain = [Range{0,512,1}, Range{0,256,1}, Range{0,384,1}]
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    mlir::OpFoldResult zero = b.getIndexAttr(0);
+    mlir::OpFoldResult one = b.getIndexAttr(1);
+    llvm::SmallVector<mlir::Range> domain;
+    for (int64_t dimSize : outputType.getShape())
+        domain.push_back(mlir::Range{zero, b.getIndexAttr(dimSize), one});
+    return domain;
+}
+
+// getTiledImplementation receives are expressed in output-space ordering (since getIterationDomain is achored on the output's shape).
+// For transpose, the intput and output dimension orderings are different permutation of each other, so before we call ExtractSliceOp::create on %input, we have to translate
+// the offsets/sizes we were given into the order %input's own dimensions actually use.
+mlir::FailureOr<mlir::TilingResult> TransposeOp::getTiledImplementation(mlir::OpBuilder &b, llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                                                        llvm::ArrayRef<mlir::OpFoldResult> sizes) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    llvm::ArrayRef<int64_t> perm = getPermutation(); // perm[i] = which input dim output dim i comes from.
+
+    // Build the input's own offsets/sizes by un-permutating the output side offsets/sizes we were given:
+    // output dim i's tile becomes input dim perm[i]'s tile
+    // E.g. input : tensor<256x384x512xf32>, output: tensor<512x256x384xf32>, permutation [2, 0, 1].
+    // Output dim[0] = input dim[2], output dim[1] = input dim[0], output dim[2] = input dim[1].
+    // If the call's output space offsets/sizes are [0,128,256] / [128,128,128], then:
+    //     i=0: perm[0]=2, so output dim[0] maps to input dim[2], hence inputOffsets[2] = offsets[0] = 0, inputSizes[2] = sizes[0] = 128.
+    //     i=1: perm[1]=0, so output dim[1] maps to input dim[0], hence inputOffsets[0] = offsets[1] = 128, inputSizes[0] = sizes[1] = 128.
+    //     i=2: perm[2]=1, so output dim[2] maps to input dim[1], hence inputOffsets[1] = offsets[2] = 256, inputSizes[1] = sizes[2] = 128.
+    llvm::SmallVector<mlir::OpFoldResult> inputOffsets(inputType.getRank());
+    llvm::SmallVector<mlir::OpFoldResult> inputSizes(inputType.getRank());
+    for (int64_t i = 0; i < outputType.getRank(); ++i) {
+        inputOffsets[perm[i]] = offsets[i];
+        inputSizes[perm[i]] = sizes[i];
+    }
+
+    llvm::SmallVector<mlir::OpFoldResult> inputStrides(inputType.getRank(), b.getIndexAttr(1));
+    auto inputSliceType = mlir::cast<mlir::RankedTensorType>(
+        mlir::tensor::ExtractSliceOp::inferResultType(inputType, inputSizes));
+    mlir::Value inputSlice = mlir::tensor::ExtractSliceOp::create(
+        b, getLoc(), inputSliceType, getInput(), inputOffsets, inputSizes, inputStrides);
+    // inputSlice = tensor.extract_slice %input[128, 256, 0] [128, 128, 128] [1, 1, 1]
+    //              : tensor<256x384x512xf32> to tensor<128x128x128xf32>
+
+    // Build the tiled transpose's own result type directly from the output-side `sizes` we were given.
+    llvm::SmallVector<int64_t> outputTileShape;
+    for (mlir::OpFoldResult size : sizes) // output size <512x256x384
+        outputTileShape.push_back(mlir::getConstantIntValue(size).value_or(mlir::ShapedType::kDynamic));
+    auto outputTileType = mlir::RankedTensorType::get(outputTileShape, outputType.getElementType());
+
+    // Permutation itself isunchanged, it is an index based map, so create the transpose op with the same permutation attribute
+    // for the smaller tiled op.
+    auto tiledOp = TransposeOp::create(b, getLoc(), outputTileType, inputSlice, getPermutationAttr());
+
+    // struct TilingResult {SmallVector<Operation *> tileOps; SmallVector<Value> tiledValues; SmallVector<Operation *> generatedSlice;}
+    // tiledOps, the new op(s) created (tiled TransposeOp instance)
+    // tiledValues, which of those ops' results standin for this iteration's slice of the overall answer. The framework takes this value amd using getResultTilePosition's offset,
+    // wraps it in a tensor.insert_slice back into the full output tensor.
+    // generatedSlices, the slice (extract_slice ops) we created along the way.
+    return mlir::TilingResult{{tiledOp}, {tiledOp.getResult()}, {inputSlice.getDefiningOp()}};
+}
+
+mlir::LogicalResult TransposeOp::getResultTilePosition(mlir::OpBuilder &b, unsigned resultNumber, llvm::ArrayRef<mlir::OpFoldResult> offsets, llvm::ArrayRef<mlir::OpFoldResult> sizes,
+                                                       llvm::SmallVector<mlir::OpFoldResult> &resultOffsets, llvm::SmallVector<mlir::OpFoldResult> &resultSizes) {
+    // The iteration domain is already the output's own shape, so the output-side offsets/sizes need no remapping here.
+    resultOffsets = llvm::SmallVector<mlir::OpFoldResult>(offsets);
+    resultSizes = llvm::SmallVector<mlir::OpFoldResult>(sizes);
+    return mlir::success();
+}
+
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> TransposeOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    // One entry per output dimension (== input rank too, here), uniform 128.
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    return llvm::SmallVector<mlir::OpFoldResult>(outputType.getRank(), b.getIndexAttr(info.getMACRows()));
+}
+
 mlir::LogicalResult TransposeOp::verify() {
     auto in   = mlir::cast<mlir::RankedTensorType>(getInput().getType());
     auto out  = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
@@ -791,7 +874,7 @@ mlir::FailureOr<mlir::TilingResult> EwBinaryOp::getTiledImplementation(mlir::OpB
     // struct TilingResult {SmallVector<Operation *> tileOps; SmallVector<Value> tiledValues; SmallVector<Operation *> generatedSlice;}
     // tiledOps, the new op(s) created (EwBinarOp instance)
     // tiledValues, which of those ops' results standin for this iteration's slice of the overall answer. The framework takes this value amd using getResultTilePosition's offset,
-    // wraps it in a tensor.insert_slice back into the full output tensor. 
+    // wraps it in a tensor.insert_slice back into the full output tensor.
     // generatedSlices, the slice (extrac_slice ops) we created along the way.
     // E.g. the two tensor.extract_slice ops inside getTiledImplementation, and listing both here tells the framework "these are new, trackable slices, canonicalize them,
     // and consider them as fusion candidates."

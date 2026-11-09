@@ -131,7 +131,11 @@ def Seki_BroadcastOp : SekiOp<"broadcast", [
     let hasVerifier = 1;
 }
 
-def Seki_TransposeOp : SekiOp<"transpose", [Pure]> {
+def Seki_TransposeOp : SekiOp<"transpose", [Pure,
+    DeclareOpInterfaceMethods<TilingInterface,
+        ["getIterationDomain", "getLoopIteratorTypes",
+         "getResultTilePosition", "getTiledImplementation"]>,
+    DeclareOpInterfaceMethods<SekiTileableOpInterface>]> {
     let summary = "Permute tensor dimensions";
     let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$permutation);
     let results   = (outs AnyRankedTensor:$output);
