@@ -5,6 +5,8 @@
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 
 #define GET_OP_CLASSES // Emit method bodies like build(), print(), ...
 #include "seki/SekiOps.cpp.inc"
@@ -226,6 +228,57 @@ void getMatmulResultSliceParams(mlir::OpBuilder &b, mlir::Value C,
     resultOffsets.push_back(zero);               // N from 0
     resultSizes.push_back(sizes[batchRank]);     // M size
     resultSizes.push_back(b.getIndexAttr(nSize));// N in full
+}
+
+// Everything both getTileSizes and getTiledImplementation need to know about a single-group reshape.
+struct ReshapeGroupInfo {
+    llvm::SmallVector<mlir::ReassociationIndices> reassoc; // indexed by the smaller-rank side
+    bool isMerge;                     // true: input is bigger-rank (a merge), false: output is bigger (a split).
+    int64_t smallerDim;               // the one non-trivial dim, on the smaller-rank side
+    int64_t outerDim, innerDim;       // the two corresponding dims on the bigger-rank side, in order
+    int64_t outerSize, innerSize;     // their static sizes, read off the bigger-rank side.
+};
+
+// Validates that `inputType`/`outputType` form exactly the shape of reshape we support: a single adjacent pair of dimensions
+// on one side collapsing into (or expanding from) one dimension on the other side, with every other dimension passing through unchanged.
+// E.g. merge: tensor<4x256x512xf32> -> tensor<(4*256)x512xf32>
+//      input bigger (rank 3 vs 2); reassoc indexed by output: [[0,1], [2]]
+//      -> group {0,1} is the non-trivial one: outerDim=0 (size 4), innerDim=1 (size 256)
+// E.g. split: tensor<(4*256)x512xf32> -> tensor<4x256x512xf32>
+//      output bigger (rank 2 vs 3); reassoc indexed by input: [[0,1], [2]]
+//      -> group {0,1} is the non-trivial one: outerDim=0 (size 4), innerDim=1 (size 256)
+mlir::FailureOr<ReshapeGroupInfo> getReshapeSingleGroupInfo(mlir::Operation *op, mlir::RankedTensorType inputType,
+                                                             mlir::RankedTensorType outputType) {
+    if (inputType.getRank() == outputType.getRank())
+        return op->emitOpError("reshape tiling requires input and output ranks to differ (a pure merge or split)");
+
+    auto reassocOpt = mlir::getReassociationIndicesForReshape(inputType, outputType);
+    if (!reassocOpt)
+        return op->emitOpError("input/output shapes are not expressible as a row-major reshape with adjacent-dimension groups");
+
+    bool isMerge = inputType.getRank() > outputType.getRank();
+    mlir::RankedTensorType biggerType = isMerge ? inputType : outputType;
+
+    int64_t nonTrivialDim = -1, count = 0;
+    for (auto [dim, group] : llvm::enumerate(*reassocOpt)) {
+        if (group.size() == 1) continue;
+        if (group.size() != 2)
+            return op->emitOpError("only merging/splitting exactly two adjacent dimensions is supported, found a group of ") << group.size();
+        ++count;
+        nonTrivialDim = static_cast<int64_t>(dim);
+    }
+    if (count != 1)
+        return op->emitOpError("only a single merge/split group is supported, found ") << count << " non-trivial groups";
+
+    ReshapeGroupInfo info;
+    info.reassoc = llvm::SmallVector<mlir::ReassociationIndices>(*reassocOpt);
+    info.isMerge = isMerge;
+    info.smallerDim = nonTrivialDim;
+    info.outerDim = info.reassoc[nonTrivialDim][0];
+    info.innerDim = info.reassoc[nonTrivialDim][1];
+    info.outerSize = biggerType.getDimSize(info.outerDim);
+    info.innerSize = biggerType.getDimSize(info.innerDim);
+    return info;
 }
 } // namespace
 
@@ -746,6 +799,25 @@ mlir::LogicalResult TransposeOp::verify() {
         if (in.getDimSize(perm[i]) != out.getDimSize(i))
             return emitOpError("output dim ") << i << " must be input dim " << perm[i];
     return mlir::success();
+}
+
+// Every dim is parallel, no accumulaiton or reduction, only reshape.
+llvm::SmallVector<mlir::utils::IteratorType> ReshapeOp::getLoopIteratorTypes() {
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    return llvm::SmallVector<mlir::utils::IteratorType>(
+        outputType.getRank(), mlir::utils::IteratorType::parallel);
+}
+
+llvm::SmallVector<mlir::Range> ReshapeOp::getIterationDomain(mlir::OpBuilder &b) {
+    // One entry {offset, size, stride} per output dimension, each spanning the output's own full extent.
+    // E.g. tensor<4x256x512xf32> -> tensor<(4*256)x512xf32>, domain [Range{0,1024,1},Range{0,512,1}]
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    mlir::OpFoldResult zero = b.getIndexAttr(0);
+    mlir::OpFoldResult one = b.getIndexAttr(1);
+    llvm::SmallVector<mlir::Range> domain;
+    for (int64_t dimSize : outputType.getShape())
+        domain.push_back(mlir::Range{zero, b.getIndexAttr(dimSize), one});
+    return domain;
 }
 
 mlir::LogicalResult ReshapeOp::verify() {

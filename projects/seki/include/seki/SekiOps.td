@@ -143,7 +143,12 @@ def Seki_TransposeOp : SekiOp<"transpose", [Pure,
     let hasVerifier = 1;
 }
 
-def Seki_ReshapeOp : SekiOp<"reshape", [Pure]> {
+def Seki_ReshapeOp : SekiOp<"reshape", [
+    Pure,
+    DeclareOpInterfaceMethods<TilingInterface, [
+        "getIterationDomain", "getLoopIteratorTypes",
+        "getResultTilePosition", "getTiledImplementation"
+    ]>, DeclareOpInterfaceMethods<SekiTileableOpInterface>]> {
     let summary = "Reshape tensor to a new shape (same element count)";
     let arguments = (ins AnyRankedTensor:$input);
     let results = (outs AnyRankedTensor:$output);
