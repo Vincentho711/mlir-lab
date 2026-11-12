@@ -820,6 +820,65 @@ llvm::SmallVector<mlir::Range> ReshapeOp::getIterationDomain(mlir::OpBuilder &b)
     return domain;
 }
 
+// For each dimension of the iteration domain, how big a "step" to chop it into.
+llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> ReshapeOp::getTileSizes(mlir::OpBuilder &b, SekiTargetInfo &info) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    auto groupOrErr = getReshapeSingleGroupInfo(getOperation(), inputType, outputType);
+    if (mlir::failed(groupOrErr))
+        return mlir::failure();
+    ReshapeGroupInfo &group = *groupOrErr;
+
+    int64_t tile = info.getMACRows();
+    // The inner (faster-varying) member must be tile-compatible: either it is a multiple of the tile size or the tile size
+    // is a multiple of it.
+    if (group.innerSize % tile != 0 && tile % group.innerSize != 0)
+        return emitOpError("merge/split group's inner dimension (size ") << group.innerSize
+            << ") is not compatible with the hardware tile size (" << tile << "): one must evenly divide the other";
+    // Merge: the one non-trivial group lives entirely as a single flat output dimension (e.g. the (4*256) in tensor<(4*256)x512xf32>),
+    //        there is only one thing to tile, it just gets the same uniform 128 as every other dimension.
+    // Split: The one non-traivial group spans 2 separate, independently-tiled output dim (outerDim and innerDim, e.g. the 4 and 256 in
+    //        tensor<4,256,512xf32>, split from the (4*256) input dim). The generic tiling framework builds one loop per output dim, independently.
+
+    llvm::SmallVector<mlir::OpFoldResult> tileSizes(outputType.getRank(), b.getIndexAttr(tile));
+
+    if (!group.isMerge) {
+        // Split: outerDim/innerDim are independent output dimensions, each normally tiled at a uniform `tile`. Override that here so one of
+        // the two is never partially tiled -- the other is then free to tile normally (even genuinely multi-tile) without ever producing a
+        // non-contiguous combined region.
+        //
+        // E.g. tensor<300,1024xf32> -> tensor<300,4,256xf32> (innerSize=256 >= tile=128, a multiple of it):
+        //   tileSizes[outerDim=1] = 1    -- always exactly one index (0,1,2, or 3)
+        //   tileSizes[innerDim=2] = 128  -- tiles normally: [0:128), [128:256)
+        //   Every call sees "one outer index x a (maybe partial) slice of inner" --
+        //   always a clean contiguous chunk of the original flat 1024 dim
+        //   (e.g. outer=2, inner=[0:128) -> flat [512,640)).
+        //
+        // E.g. tensor<300,16384xf32> -> tensor<300,256,64xf32> (innerSize=64 < tile=128, dividing it evenly):
+        //   tileSizes[outerDim=1] = 128  -- tiles normally: [0:128), [128:256)
+        //   tileSizes[innerDim=2] = 64   -- always its own full extent, never partial
+        //   Every call sees "a (maybe partial) range of outer x the COMPLETE inner
+        //   range" -- e.g. outer=[0:128) x full inner=[0:64) concatenates into one
+        //   contiguous flat [0,8192) chunk. If inner were instead also partially
+        //   tiled (say [0:32)), the same 128 outer indices would instead produce
+        //   128 separate 32-wide fragments with gaps -- not one extract_slice.
+        if (group.innerSize >= tile) {
+            tileSizes[group.outerDim] = b.getIndexAttr(1);                 // outer: always exactly one index
+            tileSizes[group.innerDim] = b.getIndexAttr(tile);              // inner: tiled normally
+        } else {
+            tileSizes[group.outerDim] = b.getIndexAttr(tile);              // outer: tiled normally
+            tileSizes[group.innerDim] = b.getIndexAttr(group.innerSize);   // inner: always its full extent
+        }
+    }
+    // Merge: the one non-trivial dim lives on the output side as a single
+    // flat dimension -- it just gets the same uniform `tile` as everything
+    // else; getTiledImplementation does the regime-dependent decomposition
+    // when reading it back from the input side.
+    // E.g. tensor<4, 256, 512xf32> -> tensor<1024, 512xf32>. The output has rank 2: dim0=1024, and dim1=512.
+    // In getTileSizes, the default inialiser already gves tileSizes = [128, 128], and for merge, that's the final answer, no override needed. 
+    return tileSizes;
+}
+
 mlir::LogicalResult ReshapeOp::verify() {
     // ReshapeOp changes the shape of a tensor without changing the data or element type.
     // The total number of elements must stay the same, only the layout of dimensions changes. 
