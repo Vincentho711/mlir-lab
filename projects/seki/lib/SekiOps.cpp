@@ -837,7 +837,7 @@ llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> ReshapeOp::getTileSizes(m
             << ") is not compatible with the hardware tile size (" << tile << "): one must evenly divide the other";
     // Merge: the one non-trivial group lives entirely as a single flat output dimension (e.g. the (4*256) in tensor<(4*256)x512xf32>),
     //        there is only one thing to tile, it just gets the same uniform 128 as every other dimension.
-    // Split: The one non-traivial group spans 2 separate, independently-tiled output dim (outerDim and innerDim, e.g. the 4 and 256 in
+    // Split: The one non-trivial group spans 2 separate, independently-tiled output dim (outerDim and innerDim, e.g. the 4 and 256 in
     //        tensor<4,256,512xf32>, split from the (4*256) input dim). The generic tiling framework builds one loop per output dim, independently.
 
     llvm::SmallVector<mlir::OpFoldResult> tileSizes(outputType.getRank(), b.getIndexAttr(tile));
@@ -877,6 +877,129 @@ llvm::FailureOr<llvm::SmallVector<mlir::OpFoldResult>> ReshapeOp::getTileSizes(m
     // E.g. tensor<4, 256, 512xf32> -> tensor<1024, 512xf32>. The output has rank 2: dim0=1024, and dim1=512.
     // In getTileSizes, the default inialiser already gves tileSizes = [128, 128], and for merge, that's the final answer, no override needed. 
     return tileSizes;
+}
+
+mlir::FailureOr<mlir::TilingResult> ReshapeOp::getTiledImplementation(mlir::OpBuilder &b, llvm::ArrayRef<mlir::OpFoldResult> offsets,
+                                                                      llvm::ArrayRef<mlir::OpFoldResult> sizes) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+    auto outputType = mlir::cast<mlir::RankedTensorType>(getOutput().getType());
+    auto groupOrErr = getReshapeSingleGroupInfo(getOperation(), inputType, outputType);
+    if (mlir::failed(groupOrErr))
+        return mlir::failure();
+    ReshapeGroupInfo &group = *groupOrErr;
+
+    // Can't take SekiTargetInfo directly, reconstruct it from module
+    auto mod = getOperation()->getParentOfType<mlir::ModuleOp>();
+    SekiTargetInfo info(mod);
+    int64_t tile = info.getMACRows();
+    int64_t B = group.innerSize;
+    mlir::AffineExpr d0 = mlir::getAffineDimExpr(0, b.getContext());
+    mlir::AffineExpr d1 = mlir::getAffineDimExpr(1, b.getContext());
+
+    llvm::SmallVector<mlir::OpFoldResult> inputOffsets(inputType.getRank());
+    llvm::SmallVector<mlir::OpFoldResult> inputSizes(inputType.getRank());
+
+    if (group.isMerge) {
+        // E.g. tensor<4,256,512xf32> -> tensor<1024,512xf32>, merging input dims [0,1] (sizes 4, 256)
+        // into output dim 0; output dim 1 (size 512) is a trivial passthrough from input dim 2.
+        // reassoc = [[0,1], [2]] (indexed by output, the smaller rank side).
+        // group.smallerDim=0, group.outerDim=0 (input, size 4).
+        // group.innerDim=1 (input, size 256) -> B=256.
+
+        // reassoc is indexed by output. Every traivial (size-1) group passes straight through to its one
+        // corresponding input dim.
+        for (auto [dim, g] : llvm::enumerate(group.reassoc)) {
+            if (static_cast<int64_t>(dim) == group.smallerDim) continue; // the merge group, handled below.
+            // E.g. dim=1, g=[2]: inputOffsets[2]=offsets[1], inputSizes[2]=sizes[1]
+            // Output dim 1's tile copies through to input dim 2 unchanged.
+            inputOffsets[g[0]] = offsets[dim];
+            inputSizes[g[0]] = sizes[dim];
+        }
+
+        // offsets[smallerDim]/sizes[smallerDim] is the tile of the one flat merged output dim, decompose t
+        // into the 2 input dims it came from.
+        // E.g. the framework asks for the third tile of the merged dim: offsets[0]=256, sizes[0]=128 (rows 256:384 of the merged 1024).
+        mlir::OpFoldResult flatOffset = offsets[group.smallerDim];
+        mlir::OpFoldResult flatSize = sizes[group.smallerDim];
+
+        if (B >= tile) {
+            // Regime 1 (B=256 >= tile=128): a tile [o,o+128) always lies entirely inside one 256-wide outer-index block.
+            // E.g. flatOffset=256: outerOffset = 256 floorDiv 256 = 1 (this is outer-index 1's block), outerSize = 1 (always,
+            //      by construction), innerOffset = 256 mod 256 = 0 (start of that block), innerSize = flatSize = 128 (carries straight
+            //      through). Result: inputOffsets=[1,0,0], inputSizes=[1,128,512]. -> tensor.extract_slice %input[1,0,0] [1,128,512] [1,1,1]
+            //         : tensor<4x256x512xf32> to tensor<1x128x512xf32>
+            //      ("outer-index 1's block, rows 0-127 of its 256, all 512 columns" -- exactly the data that flattens into output rows 256:384).
+            inputOffsets[group.outerDim] = mlir::affine::makeComposedFoldedAffineApply(b, getLoc(), d0.floorDiv(B), {flatOffset});
+            inputSizes[group.outerDim]   = b.getIndexAttr(1);
+            inputOffsets[group.innerDim] = mlir::affine::makeComposedFoldedAffineApply(b, getLoc(), d0 % B, {flatOffset});
+            inputSizes[group.innerDim]   = flatSize;
+        } else {
+            // Regime 2 (B < tile): e.g. outer=256, B=32 (tile=128), a tile
+            // [o,o+128) always spans exactly 128/32=4 complete outer indices,
+            // each contributing all 32 of its own elements (full inner range).
+            inputOffsets[group.outerDim] = mlir::affine::makeComposedFoldedAffineApply(b, getLoc(), d0.floorDiv(B), {flatOffset});
+            inputSizes[group.outerDim]   = mlir::affine::makeComposedFoldedAffineApply(b, getLoc(), d0.floorDiv(B), {flatSize});
+            inputOffsets[group.innerDim] = b.getIndexAttr(0);
+            inputSizes[group.innerDim]   = b.getIndexAttr(B);
+        }
+    } else {
+        // Split is the exact mirror of the merge example, same number in reversed: tensor<1024,512xf32> -> tensor<4,256,512xf32>.
+        // reassoc = [[0,1], [2]] now indexed by the input. outerDim=0, innerDim=1 are both output dims this time:B=256 still.
+        // getTileSizes' Regime-1 override means the framework calls us with offsets=[2,128,0], sizes=[1,128,512] (outer fixed to a
+        // index 2, inner tile [128:256), dim 2 full).
+
+        // reassoc is indexed by input. Every trivial (size-1) group's one ouput dim passes straight through to its corresponding input dim.
+        for (auto [dim, g] : llvm::enumerate(group.reassoc)) {
+            if (static_cast<int64_t>(dim) == group.smallerDim) continue; // the split group, handled below
+            // E.g. dim=1, g=[2]: inputOffsets[1]=offsets[2], inputSizes[1]=sizes[2] --
+            // same passthrough as the merge example, mirrored.
+            inputOffsets[dim] = offsets[g[0]];
+            inputSizes[dim] = sizes[g[0]];
+        }
+
+        // outerDim/innerDim are 2 independently-tiled output dims. Combine them back into one flat input offset/size.
+        // E.g. offsets[outerDim] = 2, offsets[innerDim] = 128: flatOffset = 2*256 + 128 = 640, the inverse of the merge example's
+        //      floorDiv/mod producing outer=1, inner=0 from 256.
+        mlir::OpFoldResult flatOffset = mlir::affine::makeComposedFoldedAffineApply(
+            b, getLoc(), d0 * B + d1, {offsets[group.outerDim], offsets[group.innerDim]});
+        mlir::OpFoldResult flatSize;
+        if (B >= tile) {
+            // outer is always exactly one index (tile size 1), the combined size is exactly the inner tile's own size.
+            // E.g. flatSize = sizes[innerDim] = 128.
+            flatSize = sizes[group.innerDim];
+        } else {
+            // inner is always its own full extent B, the combined size is however many complete outer indices this tile spans, times B.
+            flatSize = mlir::affine::makeComposedFoldedAffineApply(b, getLoc(), d0 * B, {sizes[group.outerDim]});
+        }
+        // Result: inputOffsets=[640,0], inputSizes=[128,512].-> tensor.extract_slice %input[640,0] [128,512] [1,1]
+        //    : tensor<1024x512xf32> to tensor<128x512xf32>
+        inputOffsets[group.smallerDim] = flatOffset;
+        inputSizes[group.smallerDim] = flatSize;
+    }
+
+    llvm::SmallVector<mlir::OpFoldResult> inputStrides(inputType.getRank(), b.getIndexAttr(1));
+    auto inputSliceType = mlir::cast<mlir::RankedTensorType>(
+        mlir::tensor::ExtractSliceOp::inferResultType(inputType, inputSizes));
+    mlir::Value inputSlice = mlir::tensor::ExtractSliceOp::create(
+        b, getLoc(), inputSliceType, getInput(), inputOffsets, inputSizes, inputStrides);
+
+    llvm::SmallVector<int64_t> outputTileShape;
+    for (mlir::OpFoldResult size : sizes)
+        outputTileShape.push_back(mlir::getConstantIntValue(size).value_or(mlir::ShapedType::kDynamic));
+    auto outputTileType = mlir::RankedTensorType::get(outputTileShape, outputType.getElementType());
+
+    // A smaller seki.reshape on the slice, e.g. tensor<1x128x512xf32> -> tensor<128x512xf32> (merge) or tensor<128x512xf32> -> tensor<1x128x512xf32>
+    // (split). Both are trivially valid: merging/splitting a leading size-1 dimension never needs any real decomposition.
+    auto tiledOp = ReshapeOp::create(b, getLoc(), outputTileType, inputSlice);
+
+    return mlir::TilingResult{{tiledOp}, {tiledOp.getResult()}, {inputSlice.getDefiningOp()}};
+}
+
+mlir::LogicalResult ReshapeOp::getResultTilePosition(mlir::OpBuilder &b, unsigned resultNumber, llvm::ArrayRef<mlir::OpFoldResult> offsets, llvm::ArrayRef<mlir::OpFoldResult> sizes,
+                                                     llvm::SmallVector<mlir::OpFoldResult> &resultOffsets, llvm::SmallVector<mlir::OpFoldResult> &resultSizes) {
+    resultOffsets = llvm::SmallVector<mlir::OpFoldResult>(offsets);
+    resultSizes = llvm::SmallVector<mlir::OpFoldResult>(sizes);
+    return mlir::success();
 }
 
 mlir::LogicalResult ReshapeOp::verify() {
