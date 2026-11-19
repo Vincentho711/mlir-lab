@@ -2,6 +2,9 @@
 
 // Multi-head attention head-swap : tensor<B,S,H,D> -> tensor<B,H,S,D>, permutation=[0,2,1,3].
 // Swapping exactly the 2 middle axes while B and D pass stright through.
+// Verifying that the extract_slice's offsets come out correctly un-permutated, the loops nest in output order.
+// arg=B, arg3=H, arg5=S, arg7=D, but the input slice reads [arg1, arg5, arg3, arg7], with
+// arg3/arg5 swapped, matching permutation=[0,2,1,3].
 
 // CHECK-LABEL: func.func @transpose_head_swap
 // CHECK: scf.for
