@@ -122,3 +122,19 @@ func.func @matmul_relu_cast_fuse(%A: tensor<256x512xbf16>, %B: tensor<512x256xbf
     %cast = seki.cast %r : tensor<256x256xf32> -> tensor<256x256xbf16>
     return %cast : tensor<256x256xbf16>
 }
+
+// -----
+
+// Test 6: no seed, no group. ew_unary and ew_binary are SekiTileableOpInterface
+// and SekiEpilogueFusableOpInterface, but neither is a SekiFusionSeedOpInterface, so neither can start
+// a new fused_computation. %a has exactly one use, we verify that no fused_computation is started.
+// CHECK-LABEL: func.func @ew_unary_binary_no_seed_not_fused
+// CHECK-NOT: seki.fused_computation
+// CHECK: %[[A:.*]] = seki.ew_unary< exp> %{{.*}} : tensor<384x128xf32>
+// CHECK-NEXT: %[[B:.*]] = seki.ew_binary< add> %[[A]], %{{.*}} : tensor<384x128xf32>
+// CHECK-NEXT: return %[[B]] : tensor<384x128xf32>
+func.func @ew_unary_binary_no_seed_not_fused(%x: tensor<384x128xf32>, %y: tensor<384x128xf32>) -> tensor<384x128xf32> {
+    %a = seki.ew_unary<exp> %x : tensor<384x128xf32>
+    %b = seki.ew_binary<add> %a, %y : tensor<384x128xf32>
+    return %b : tensor<384x128xf32>
+}
