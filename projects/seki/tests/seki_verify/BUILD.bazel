@@ -1,0 +1,17 @@
+load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//bazel:lit.bzl", "glob_lit_tests")
+
+glob_lit_tests(
+    tools = ["//projects/seki:seki-opt"],
+)
+
+cc_test(
+    name = "reference_coverage_test",
+    srcs = ["reference_coverage_test.cpp"],
+    deps = [
+        "//projects/seki:SekiDialect",
+        "//projects/seki:SekiVerifyInterfaces",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//third-party/unittest:gtest_main",
+    ],
+)
