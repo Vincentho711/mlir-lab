@@ -8,7 +8,7 @@
 // reference shares no indexing maps or reduction order with the passes it checks. Reductions run
 // sequentially from index 0, so results are bit-reproducible.
 //
-// Numerics (they follow torch / upstream arith and ISA D3b, D17, D21):
+// Numerics:
 // - matmul / batch_matmul accumulate in f32 (or the widest operand type if wider) starting from C,
 //   sequentially over k, and narrow once at the end to C's element type.
 // - reduce and softmax combine in the element type; sum starts from -0.0, max from -inf, min from +inf.
@@ -43,7 +43,9 @@ mlir::Value indexConst(mlir::OpBuilder &b, mlir::Location loc, int64_t v) {
     return mlir::arith::ConstantIndexOp::create(b, loc, v);
 }
 
-/// The extents of `tensor` as index values (tensor.dim for dynamic dims).
+/// E.g. tensor<4x8xf32> or tensor<?x8xf32>. Check whether it is a dynamic dimension, if so, create a `tensor.dim` operation: `tensor<?x8xf32> -> %dim = tensor.dim %tensor, %c0 : tensor<?x8Xf32>`.
+/// This obtains the actual size of dimension 0 at runtime.
+/// If it is static, e.g. `tensor<4x8xf32>` produces the dim size like `%c8 = arith.constant 8 : index`.
 Indices getExtents(mlir::OpBuilder &b, mlir::Location loc, mlir::Value tensor) {
     auto type = mlir::cast<mlir::RankedTensorType>(tensor.getType());
     Indices extents;
@@ -51,6 +53,18 @@ Indices getExtents(mlir::OpBuilder &b, mlir::Location loc, mlir::Value tensor) {
         extents.push_back(mlir::ShapedType::isDynamic(size)
                               ? mlir::Value(mlir::tensor::DimOp::create(b, loc, tensor, d))
                               : indexConst(b, loc, size));
+    // tensor<?x8x16xf32> ->
+    //     %c0 = arith.constant 0 : index
+    //     %c8 = arith.constant 8 : index
+    //     %c16 = arith.constant 16 : index
+
+    //     %dim0 = tensor.dim %tensor, %c0 : tensor<?x8x16xf32>
+
+    // extents = {
+    //     %dim0,  // Runtime size of dim 0
+    //     %c8,    // Constant 8
+    //     %c16    // Constant 16
+    // };
     return extents;
 }
 
@@ -68,6 +82,19 @@ mlir::Value buildEmpty(mlir::OpBuilder &b, mlir::Location loc, mlir::RankedTenso
 mlir::Value buildLoopNest(mlir::OpBuilder &b, mlir::Location loc, mlir::ValueRange extents, mlir::Value dest,
                           NestBodyFn body) {
     Indices lbs(extents.size(), indexConst(b, loc, 0)), steps(extents.size(), indexConst(b, loc, 1));
+    // For extents = [2, 3], steps = [1, 1]:
+    // Build nested scf.for loops.
+    //
+    // For extents = [2, 3], conceptually creates:
+    //
+    //   scf.for i = 0 to 2 {
+    //     scf.for j = 0 to 3 {
+    //       ...
+    //     }
+    //   }
+    //
+    // `dest` is the initial loop-carried value.
+    // `ivs` contains the current indices: [0,0], [0, 1], [0, 2], [1, 0], ..., [1,2].
     mlir::scf::LoopNest nest = mlir::scf::buildLoopNest(
         b, loc, lbs, extents, steps, dest,
         [&](mlir::OpBuilder &nb, mlir::Location nloc, mlir::ValueRange ivs,
@@ -76,6 +103,30 @@ mlir::Value buildLoopNest(mlir::OpBuilder &b, mlir::Location loc, mlir::ValueRan
 }
 
 /// dest[ivs] = element(ivs) for every index of `dest` (whose extents are `extents`); returns the filled tensor.
+/// Insert the computed element `element(nb, nloc, vis)` into the destination tensor at the current indices, where the element()
+/// computation might be defined as:
+/// ElementFn element =
+///     [&](mlir::OpBuilder &b,
+///         mlir::Location loc,
+///         mlir::ValueRange ivs) -> mlir::Value {
+///
+///         // Get the current indices.
+///         auto i = ivs[0];
+///         auto j = ivs[1];
+///
+///         // Convert index values into i32 values.
+///         auto i32 = b.getI32Type();
+///
+///         auto iValue = mlir::arith::IndexCastOp::create(
+///             b, loc, i32, i);
+///
+///         auto jValue = mlir::arith::IndexCastOp::create(
+///             b, loc, i32, j);
+///
+///         // Compute i + j.
+///         return mlir::arith::AddIOp::create(
+///             b, loc, iValue, jValue);
+///         };
 mlir::Value buildTensor(mlir::OpBuilder &b, mlir::Location loc, mlir::Value dest, mlir::ValueRange extents,
                         ElementFn element) {
     return buildLoopNest(b, loc, extents, dest,
@@ -90,8 +141,11 @@ mlir::Value buildFold(mlir::OpBuilder &b, mlir::Location loc, mlir::Value extent
     auto loop = mlir::scf::ForOp::create(
         b, loc, indexConst(b, loc, 0), extent, indexConst(b, loc, 1), mlir::ValueRange{init},
         [&](mlir::OpBuilder &nb, mlir::Location nloc, mlir::Value iv, mlir::ValueRange iterArgs) {
-            mlir::scf::YieldOp::create(nb, nloc, combine(nb, nloc, iv, iterArgs[0]));
+            mlir::scf::YieldOp::create(nb, nloc, combine(nb, nloc, iv, iterArgs[0])); // iterArgs[0] is the accumulated value from the previous iter.
         });
+        // Conceptually: for (int iv = 0; iv < extent; iv++) {
+        //    // Perform accumulation.
+        // }
     return loop.getResult(0);
 }
 
@@ -103,9 +157,19 @@ mlir::Value buildElementwise(mlir::OpBuilder &b, mlir::Location loc, mlir::Value
     Indices extents = getExtents(b, loc, inputs[0]);
     mlir::Value dest = buildEmpty(b, loc, inType.clone(resultElemType), extents);
     return buildTensor(b, loc, dest, extents, [&](mlir::OpBuilder &nb, mlir::Location nloc, mlir::ValueRange ivs) {
+        // ivs = {%c1, %c2} gives:
+        // %a = tensor.extract %A[%c1, %c2]
+        // %b = tensor.extract %B[%c1, %c2]
+        // scalars = {%a, %b};
         Indices scalars;
         for (mlir::Value in : inputs)
             scalars.push_back(mlir::tensor::ExtractOp::create(nb, nloc, in, ivs));
+        // `fn` could be:
+        // fn = [](mlir::OpBuilder &b,
+        //         mlir::Location loc,
+        //         mlir::ValueRange scalars) {
+        //             return mlir::arith::AddFOp::create(b, loc, scalars[0], scalars[1]);
+        //         };
         return fn(nb, nloc, scalars);
     });
 }
@@ -226,6 +290,10 @@ mlir::Value linearize(mlir::OpBuilder &b, mlir::Location loc, mlir::ValueRange i
     if (ivs.empty())
         return indexConst(b, loc, 0);
     mlir::Value linear = ivs[0];
+    // Suppose tensor<3x4xf32> and extensts = [3, 4]. We want to linearise ivs = [1, 2]. The row major formula is:
+    // linear = i*4 + j
+    // Substituting gives linear = 1*4+2 = 6, so we multiply the linear = ivs[0] = 1 with the current extent, then add the current iv
+    // to the linearised value.
     for (auto [iv, extent] : llvm::zip_equal(ivs.drop_front(), extents.drop_front()))
         linear = mlir::arith::AddIOp::create(b, loc, mlir::arith::MulIOp::create(b, loc, linear, extent), iv);
     return linear;
@@ -259,18 +327,30 @@ mlir::Value buildMatmul(mlir::OpBuilder &b, mlir::Location loc, mlir::Value A, m
     auto cType = mlir::cast<mlir::RankedTensorType>(C.getType());
     mlir::Type aElem = mlir::getElementTypeOrSelf(A), cElem = cType.getElementType();
     mlir::Type accType = b.getF32Type();
+    // Determining the accumulation type by selecting the widest type among f32, element type of A and element type of B.
     for (mlir::Type t : {aElem, cElem})
         if (t.getIntOrFloatBitWidth() > accType.getIntOrFloatBitWidth())
             accType = t;
 
     int64_t rank = cType.getRank();
+    // Extracts the reduction dimension K from A when A [MxK], B [KxN] and C[MxN].
     mlir::Value K = getExtents(b, loc, A)[rank - 1];
     Indices extents = getExtents(b, loc, C);
     mlir::Value dest = buildEmpty(b, loc, cType, extents);
+    // buildTensor creates loop equivalent to:
+    // for (m = 0; m < 2; m++) {
+    //    for (n = 0; n < 2; n++) {
+              // Calculate D[m,n].
+    //    }
+    // }
     return buildTensor(b, loc, dest, extents, [&](mlir::OpBuilder &nb, mlir::Location nloc, mlir::ValueRange ivs) {
         mlir::ValueRange batch = ivs.drop_back(2);
         mlir::Value m = ivs[rank - 2], n = ivs[rank - 1];
+        // Creates %c = tensor.extract %C[%c1, %c2] when the operation is D = C+A*B, the initial accumulator is already the corresponding value from C.
         mlir::Value c = convertScalar(nb, nloc, mlir::tensor::ExtractOp::create(nb, nloc, C, ivs), accType);
+        // buildFold works by acc=combine(k,acc), it iterates k = 0, 1, 2, ..., K-1. At each indices of A and B, aIdx = {m, k); and bIdx = {k, n};. bIdx could be flipped if transposeB==1.
+        // convertScalar() extracts the scalar value at those indices.
+        // Conceptually: acc = acc + a*bv = acc + A_{m,k}B_{k,n}.
         mlir::Value sum = buildFold(nb, nloc, K, c, [&](mlir::OpBuilder &fb, mlir::Location floc, mlir::Value k,
                                                         mlir::Value acc) {
             Indices aIdx(batch.begin(), batch.end()), bIdx(batch.begin(), batch.end());
@@ -280,39 +360,51 @@ mlir::Value buildMatmul(mlir::OpBuilder &b, mlir::Location loc, mlir::Value A, m
             mlir::Value bv = convertScalar(fb, floc, mlir::tensor::ExtractOp::create(fb, floc, B, bIdx), accType);
             return mlir::arith::AddFOp::create(fb, floc, acc, mlir::arith::MulFOp::create(fb, floc, a, bv));
         });
+        // Converts final result back to the output type, the accumulated result is converted back to the element type of C.
         return convertScalar(nb, nloc, sum, cElem);
     });
 }
 
-/// Extents of a reshape result: static dims as given; dynamic dims from the adjacent-group reassociation
-/// (collapse: product of the group; expand: the source dim divided by the group's static dims), or, with a
-/// single dynamic result dim, the element count divided by the static dims.
+/// Calculates the actual dimensions of a tensor after a reshape, particularly when the output tensor has dynamic dimensions (?).
+/// E.g. if output has one dynamic dimension 6x? = 2x3x4.
 llvm::FailureOr<Indices> getReshapeResultExtents(mlir::OpBuilder &b, mlir::Location loc, mlir::Value input,
                                                  mlir::RankedTensorType outType) {
     auto inType = mlir::cast<mlir::RankedTensorType>(input.getType());
+    // For tensor<?x4x8xf32>, inExtents[0] is runtime value of input dim 0, inExtents[1]=4 and inExtents[2]=8.
     Indices inExtents = getExtents(b, loc, input);
     Indices outExtents;
     for (int64_t size : outType.getShape())
+        // Initialise the output extents, dynamic becomes empty mlir::value.
         outExtents.push_back(mlir::ShapedType::isDynamic(size) ? mlir::Value() : indexConst(b, loc, size));
     if (outType.hasStaticShape())
         return outExtents;
 
     auto divideOutStatic = [&](mlir::Value total, llvm::ArrayRef<int64_t> outDims) -> llvm::FailureOr<mlir::Value> {
         int64_t dynamicCount = llvm::count_if(outDims, [&](int64_t d) { return outType.isDynamicDim(d); });
+        // For input: [2,3,4], output: [?,?,4], return failure because there is more than one solutions.
         if (dynamicCount != 1)
             return mlir::failure();
         int64_t staticProduct = 1;
         for (int64_t d : outDims)
             if (!outType.isDynamicDim(d))
                 staticProduct *= outType.getDimSize(d);
+        // Dynamic dim = (total number of elements) / (product of static dimensions)
         return mlir::Value(mlir::arith::DivUIOp::create(b, loc, total, indexConst(b, loc, staticProduct)));
     };
+    // Assign a calculated extent to all dynamic dimensions in a specific group, only correct when the goup has exactly one dynamic dimensions.
+    // E.g. outDims = [0, 1]
+    // v = %calculated_extent
+    // outExtents[0] = %calculated_extent
+    // outExtents[1] = %calculated_extent
     auto setDynamic = [&](llvm::ArrayRef<int64_t> outDims, mlir::Value v) {
         for (int64_t d : outDims)
             if (outType.isDynamicDim(d))
                 outExtents[d] = v;
     };
-
+    // E.g. input: tensor<2x3x4xf32> and output: tensor<6x4xf32>, the dimensions can be grouped as: Output dimensions: [0] [1].
+    // The first 2 input dims are collapsed into the first output dimension, 2x3=6.
+    // The thrid input dim maps to second output dimension, 4=4.
+    // getReassociationIndicesForReshape(inType, outType) attempts to find such a relationship.
     if (auto reassoc = mlir::getReassociationIndicesForReshape(inType, outType)) {
         bool collapse = inType.getRank() > outType.getRank();
         for (auto [g, group] : llvm::enumerate(*reassoc)) {
@@ -334,6 +426,9 @@ llvm::FailureOr<Indices> getReshapeResultExtents(mlir::OpBuilder &b, mlir::Locat
         return outExtents;
     }
 
+    // Fallback path when no reallocation is available. In which case, we fall back to using the total number of input elements.
+    // E.g. Input: tensor<2x3x4xf32>, Output: tensor<?x8xf32>
+    // The total input elements 2x3x4 = 24. Static output product is 8, therefore dynamic dim = 24/8 = 3.
     llvm::SmallVector<int64_t> allDims = llvm::to_vector(llvm::seq<int64_t>(0, outType.getRank()));
     llvm::FailureOr<mlir::Value> extent = divideOutStatic(product(b, loc, inExtents), allDims);
     if (mlir::failed(extent))

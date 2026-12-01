@@ -12,7 +12,7 @@ def SekiReferenceLoweringOpInterface : OpInterface<"SekiReferenceLoweringOpInter
         operand accessors must not be used for values. Attributes and result types are read from
         the op. --seki-lower-to-reference applies it to every op that implements it.
 
-        Dialect-neutral: seki ops implement it now, seki_hw ops from Phase 24.
+        Dialect-neutral: applicable to both seki and seki_hw ops.
     }];
     let cppNamespace = "::mlir::seki_verify";
     let methods = [

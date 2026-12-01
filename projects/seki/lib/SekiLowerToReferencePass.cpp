@@ -44,7 +44,7 @@ bool isSekiDialectOp(mlir::Operation *op) {
     return ns == "seki" || ns == "seki_hw";
 }
 
-/// A terminator of an op that implements the interface (seki.yield in seki.fused_computation)
+/// A terminator of an op that implements the interface, e.g. seki.yield in seki.fused_computation,
 /// is consumed by its parent's lowering and needs no reference of its own.
 bool isConsumedByParent(mlir::Operation *op) {
     return op->hasTrait<mlir::OpTrait::IsTerminator>() &&
@@ -85,6 +85,8 @@ struct SekiLowerToReferencePass
 
         bool missing = false;
         module.walk([&](mlir::Operation *op) {
+            // Add !isSekiHwDialectOp(op) here when SekiHwDialectOp reference lowering is supported.
+            // isConsumedByParetnt(op) excludes terminator like seki.yield.
             if (!isSekiDialectOp(op) || mlir::isa<SekiReferenceLoweringOpInterface>(op) || isConsumedByParent(op))
                 return;
             op->emitOpError("has no reference lowering (does not implement SekiReferenceLoweringOpInterface)");
@@ -93,16 +95,22 @@ struct SekiLowerToReferencePass
         if (missing)
             return signalPassFailure();
 
+        // Option of SekiLowerToRefernence to corrupt float with poison (NaN), defaults to true.
         if (poisonAsNan)
             replaceFloatPoisonByNan(module);
 
+        // Simply returns the input type as the output type because SekiLowerToReference is a verification pass, so
+        // it doesn't chnge type when IR passes through. 
         mlir::TypeConverter typeConverter;
         typeConverter.addConversion([](mlir::Type type) { return type; });
 
+        // For all the remaining operations not defined (a.k.a unknown ops), mark them to be legal to be converted if
+        // and only if the op implements `SekiReferenceLoweringOpInterface`, so they can be lowered.
         mlir::ConversionTarget target(*ctx);
         target.markUnknownOpDynamicallyLegal(
             [](mlir::Operation *op) { return !mlir::isa<SekiReferenceLoweringOpInterface>(op); });
 
+        // Register lowering or conversion patterns to the pattern set.
         mlir::RewritePatternSet patterns(ctx);
         patterns.add<LowerToReferencePattern>(typeConverter, ctx);
         if (mlir::failed(mlir::applyPartialConversion(module, target, std::move(patterns))))
